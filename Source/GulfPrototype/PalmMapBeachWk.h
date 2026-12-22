@@ -1,0 +1,38 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "PalmPed.h"
+
+class AGulfCharacter;
+class APalmPed;
+class UWorld;
+
+namespace PalmBeachWalk
+{
+
+    void Begin(UWorld* World);
+
+    void End();
+
+    bool Active();
+
+    bool Ready(UWorld* World);
+
+    bool Hurry(UWorld* World, int32 NextIndex);
+
+    bool Makes(int32 I);
+
+    EPalmRole RoleFor(int32 I);
+
+    void RosterSpot(int32 I, EPalmRole Role, FVector& P, FVector& Along);
+
+    void Made(int32 I, EPalmRole Role, APalmPed* Ped);
+
+    float Extent(const FVector& Home, float Own);
+
+    void RosterEnded(UWorld* World, int32 Total);
+
+    void PlacePickups(UWorld* World);
+
+    void Tick(UWorld* World, const TArray<TObjectPtr<APalmPed>>& People, const AGulfCharacter* Hero, float DeltaSeconds);
+}

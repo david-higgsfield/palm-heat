@@ -1,0 +1,276 @@
+#include "PalmPed.h"
+#include "PalmWantedNow.h"
+#include "PalmPoliceLook.h"
+namespace PalmLaw { FVector Way(const APalmPed& Man, const FVector& Goal); }
+#include "PalmAction.h"
+#include "GulfCharacter.h"
+
+#include "PalmMapBeachWk.h"
+
+#include "Components/CapsuleComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Engine/World.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/PlayerController.h"
+#include "Kismet/GameplayStatics.h"
+
+APalmPed::APalmPed()
+{
+    PrimaryActorTick.bCanEverTick=true;
+    GetCapsuleComponent()->InitCapsuleSize(32,92);
+    GetCapsuleComponent()->SetCollisionResponseToChannel(ECC_Visibility,ECR_Block);
+    GetCapsuleComponent()->SetCollisionResponseToChannel(ECC_Camera,ECR_Ignore);
+    GetMesh()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    AGulfCharacter::SetupAnimationDriver(GetMesh());
+    Outfit=CreateDefaultSubobject<USkeletalMeshComponent>(TEXT("ResidentOutfit"));
+    Outfit->SetupAttachment(GetMesh());
+    Outfit->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    Outfit->SetGenerateOverlapEvents(false);
+    Outfit->SetCanEverAffectNavigation(false);
+    Outfit->SetCullDistance(17000.f);
+    auto* Move=GetCharacterMovement();
+    Move->bRunPhysicsWithNoController=true;
+    Move->bOrientRotationToMovement=true;
+    Move->RotationRate=FRotator(0,330,0);
+    Move->MaxWalkSpeed=145.f;
+    Move->MaxAcceleration=600.f;
+    Move->GroundFriction=2.7f;
+    Move->BrakingDecelerationWalking=470.f;
+    AGulfCharacter::ConfigureGroundContact(Move);
+    AutoPossessAI=EAutoPossessAI::Disabled;
+}
+
+bool APalmPed::InitializePed(int32 Preset,EPalmRole NewRole,FVector Direction,AGulfCharacter* Hero)
+{
+    const FGulfPreset* Appearance=GetDefault<AGulfCharacter>()->GetConfiguredPreset(Preset);
+
+    const int32 Body=PalmPoliceLook::Body(Preset,NewRole,Hero);
+    const FGulfPreset* Shown=Body==Preset?Appearance:GetDefault<AGulfCharacter>()->GetConfiguredPreset(Body);
+    if (!Appearance || !Shown || !AGulfCharacter::FitOutfit(GetMesh(),Outfit,*Shown)) return false;
+    Motion.Configure(GetMesh(), Shown->Asset.ToSoftObjectPath(), Body);
+    PalmPoliceLook::Dress(Outfit,NewRole,Preset,Body);
+    Player=Hero; Role=NewRole; Index=Preset;
+    Home=GetActorLocation(); LastPosition=Home; Along=Direction.GetSafeNormal2D();
+    if (Along.IsNearlyZero()) Along=FVector::ForwardVector;
+    SetActorRotation(Along.Rotation());
+    ThinkTimer=.03f*(Index%13);
+    NextStop();
+    SetActorTickEnabled(true);
+    return true;
+}
+
+FString APalmPed::ContextLabel() const
+{
+    switch(Role)
+    {
+        case EPalmRole::Vendor: return TEXT("Ice cream vendor");
+        case EPalmRole::Waiter: return TEXT("Waiter");
+        case EPalmRole::Lifeguard: return TEXT("Lifeguard");
+        case EPalmRole::Musician: return TEXT("Street musician");
+        case EPalmRole::Officer: return TEXT("Patrol officer");
+        case EPalmRole::Swat: return TEXT("SWAT officer");
+        case EPalmRole::Beachgoer: return TEXT("Beachgoer");
+        default: return TEXT("Passerby");
+    }
+}
+
+void APalmPed::NextStop()
+{
+    if (FPalmCrowdPort::NextStop(*this)) return;
+    ReplyState = EReplyState::None;
+    ++Leg;
+    const bool Stationary=Role==EPalmRole::Vendor || Role==EPalmRole::Lifeguard || Role==EPalmRole::Musician;
+
+    float Extent=Stationary?0.f:Role==EPalmRole::Waiter?220.f:Role==EPalmRole::Beachgoer?340.f:680.f+(Index%5)*73.f;
+    if (PalmBeachWalk::Active()) Extent=PalmBeachWalk::Extent(Home,Extent);
+
+    Goal=Home+Along*Extent*(Leg%2==0?-1.f:1.f);
+    Phase=Stationary?18.f:(1.2f+.36f*(Index%7));
+
+    if (Stationary && PalmBeachWalk::Active() && FVector::DistSquared2D(GetActorLocation(),Home)>FMath::Square(150.f)) Phase=.6f;
+
+    GetCharacterMovement()->MaxWalkSpeed=(Role==EPalmRole::Beachgoer?103.f:135.f+(Index%6)*5.f)*UPalmMotionLibrary::ActivePlan().PedestrianPace;
+}
+
+void APalmPed::Alarm(const FVector& Location)
+{
+    if (!IsAvailable() || IsOfficer()) return;
+    ReplyState = EReplyState::None;
+    FVector Away=(GetActorLocation()-Location).GetSafeNormal2D();
+    if (Away.IsNearlyZero()) Away=Along;
+    bFollowing=false; FleeLeft=6.f+Index%7; Phase=0.f;
+    Goal=GetActorLocation()+Away*(1300.f+Index%7*115.f);
+
+    GetCharacterMovement()->MaxWalkSpeed=430.f*UPalmMotionLibrary::ActivePlan().SprintSpeed/690.f;
+}
+
+void APalmPed::Speak(AGulfCharacter* Hero,bool bFriendly)
+{
+    if (!IsAvailable() || !Hero) return;
+    Player=Hero;
+    if (!bFriendly)
+    {
+        if (FPalmFightPort::Taunt(*this, Hero)) return;
+        PalmAction::Sound(Hero,TEXT("hero_taunt"),.6f);
+        if (IsOfficer()) Hero->ReportCrime(8.f); else Alarm(Hero->GetActorLocation());
+        Hero->Feedback(ContextLabel()+TEXT(": Cool it!")); return;
+    }
+    Phase=4.5f; Goal=GetActorLocation();
+
+    ConsumeMovementInputVector();
+    ReplyState = EReplyState::Stopping;
+    bFollowing=Role==EPalmRole::Resident && Index%5==0 && !bFollowing;
+    const TCHAR* Reply=Role==EPalmRole::Vendor?TEXT("Ice cream for $5.   F — buy"):
+        Role==EPalmRole::Lifeguard?TEXT("Strong current by the pier today."):
+        Role==EPalmRole::Musician?TEXT("Stay for the next verse."):
+        IsOfficer()?TEXT("Enjoy your walk."):bFollowing?TEXT("Let's walk together."):TEXT("Nice day for a walk.");
+    Hero->Feedback(ContextLabel()+TEXT(": ")+Reply,3.5f);
+    PalmAction::Sound(this,IsOfficer()?TEXT("cop_shout"):(Index<40?TEXT("greet_m"):TEXT("greet_f")),.65f);
+}
+
+void APalmPed::TurnToSpeaker(float DeltaSeconds)
+{
+    if (ReplyState == EReplyState::None || !Player.IsValid()) return;
+    const FVector Heading = (Player->GetActorLocation() - GetActorLocation()).GetSafeNormal2D();
+    if (!Heading.IsNearlyZero())
+    {
+        const float Yaw = FMath::FixedTurn(GetActorRotation().Yaw, Heading.Rotation().Yaw, 230.f * DeltaSeconds);
+        SetActorRotation(FRotator(0.f, Yaw, 0.f));
+    }
+    if (ReplyState == EReplyState::Stopping && GetVelocity().SizeSquared2D() < FMath::Square(2.f))
+    {
+        ReplyState = EReplyState::Talking;
+        Motion.Gesture(TEXT("Talk"));
+    }
+}
+
+float APalmPed::TakeDamage(float Damage,const FDamageEvent& Event,AController* Source,AActor* Causer)
+{
+    { float Ported=0.f; if (FPalmFightPort::TakeDamage(*this,Damage,Event,Source,Causer,Ported)) return Ported; }
+    if (Damage<=0 || !IsAvailable()) return 0.f;
+    const float Applied=Super::TakeDamage(Damage,Event,Source,Causer);
+    Stamina=FMath::Max(0.f,Stamina-Applied);
+    AGulfCharacter* Hero=Player.Get();
+    if (Hero && ((Source && Source->IsPlayerController()) || Causer==Hero || (Causer && Causer->GetOwner()==Hero)))
+        Hero->ReportCrime(IsOfficer()?55.f:32.f);
+    PalmAction::Sound(this,Index<40?TEXT("pain_m"):TEXT("pain_f"),.65f);
+    if (!IsAvailable())
+    {
+        Motion.Suspend(GetMesh());
+        Recovery=25.f; Contact=0; bFollowing=false; bChasing=false;
+        GetCharacterMovement()->StopMovementImmediately();
+        GetCharacterMovement()->DisableMovement();
+        GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        Outfit->SetRelativeRotation(FRotator(0,0,-78.f)); Outfit->SetRelativeLocation(FVector(0,0,18.f));
+    }
+    else if (Causer) Alarm(Causer->GetActorLocation());
+    return Applied;
+}
+
+void APalmPed::Decide(float Step)
+{
+    if (FPalmFightPort::Decide(*this, Step)) return;
+    AGulfCharacter* Hero=Player.Get();
+    const auto* PC=GetWorld()->GetFirstPlayerController();
+    const APawn* Current=PC?PC->GetPawn().Get():nullptr;
+    if (!Hero || !Current) return;
+    const FVector P=GetActorLocation(), Target=Current->GetActorLocation();
+    const float Dist=FVector::Dist2D(P,Target);
+
+    float PoseInterval = 0.f;
+    if (Dist > 17000.f) PoseInterval = .22f;
+    else if (Dist > 9000.f) PoseInterval = 1.f / 15.f;
+    else if (Dist > 4200.f) PoseInterval = 1.f / 30.f;
+    GetMesh()->SetComponentTickInterval(PoseInterval);
+    FPalmCrowdPort::Detail(*this, Dist);
+    const int32 Level=Hero->GetWantedLevel();
+    const bool Respond=IsOfficer() && Level>0 && (Role!=EPalmRole::Swat || Level>=4) && !Hero->IsDead();
+    if (Respond && Dist<11000.f)
+    {
+        ReplyState = EReplyState::None;
+        if (!bChasing && PalmWantedNow::On())
+            UE_LOG(LogTemp,Display,TEXT("PALM_WANTEDNOW chase officer=%d role=%s dist %.0f level %d frame %llu t=%.3f"),Index,
+                Role==EPalmRole::Swat?TEXT("swat"):TEXT("officer"),Dist,Level,(unsigned long long)GFrameCounter,GetWorld()->GetTimeSeconds());
+        bChasing=true; Phase=0.f; Goal=Hero->IsSearching()?Hero->GetLastKnownPosition():Target;
+
+        GetCharacterMovement()->MaxWalkSpeed=(Role==EPalmRole::Swat?500.f:450.f)*UPalmMotionLibrary::ActivePlan().SprintSpeed/690.f;
+        if (Dist<4900.f)
+        {
+            FCollisionQueryParams Params(SCENE_QUERY_STAT(PalmWitness),false,this);
+            Params.AddIgnoredActor(Current); Params.AddIgnoredActor(Hero);
+            FHitResult Obstruction;
+            if (!GetWorld()->LineTraceSingleByChannel(Obstruction,P+FVector(0,0,46),Target+FVector(0,0,40),ECC_Visibility,Params))
+            {
+                Hero->WitnessedByPolice(); Goal=Target;
+                if (Current==Hero && Dist<162.f)
+                {
+                    Contact+=Step;
+                    if (Contact>1.3f && Hero->GetVelocity().Size2D()<175.f) { Hero->Arrest(); Contact=0.f; }
+                    else if (Contact>2.1f)
+                    {
+                        UGameplayStatics::ApplyDamage(Hero,Role==EPalmRole::Swat?14.f:8.f,nullptr,this,nullptr);
+                        Contact=0.f;
+                    }
+                }
+                else Contact=0.f;
+            }
+        }
+        Goal=PalmLaw::Way(*this,Goal);
+        PalmPoliceLook::Held(*this,P,LastPosition,Goal,Current,Hero,Contact);
+    }
+    else if (bChasing) { bChasing=false; Contact=0.f; NextStop(); }
+    else if (FleeLeft>0)
+    {
+        ReplyState = EReplyState::None;
+        FleeLeft-=Step;
+        if (FleeLeft<=0.f) NextStop();
+    }
+    else if (ReplyState != EReplyState::None)
+    {
+        Phase -= Step;
+        if (Phase <= 0.f) ReplyState = EReplyState::None;
+    }
+    else if (bFollowing)
+    {
+        if (Dist>2200.f) { bFollowing=false; NextStop(); }
+        else if (Dist>250.f) { Goal=Target; Phase=0.f; }
+        else { Goal=P; Phase=.5f; }
+    }
+    else if (Phase>0.f) Phase-=Step;
+    else if (FVector::DistSquared2D(P,Goal)<FMath::Square(85.f)) NextStop();
+    else if (Dist<8500.f && FVector::DistSquared2D(P,LastPosition)<FMath::Square(5.f))
+    {
+
+        FVector Side=FVector::CrossProduct(Along,FVector::UpVector);
+        Goal=P+Along*(Leg%2?160.f:-160.f)+Side*(Index%2?100.f:-100.f);
+        ++Leg;
+    }
+    LastPosition=P;
+}
+
+void APalmPed::Tick(float Dt)
+{
+    Super::Tick(Dt);
+    if (Index==INDEX_NONE) return;
+    if (FPalmFightPort::Tick(*this, Dt)) return;
+    if (!IsAvailable())
+    {
+        Recovery-=Dt;
+        if (Recovery<=0.f)
+        {
+            SetActorLocation(Home,false,nullptr,ETeleportType::TeleportPhysics);
+            GetCapsuleComponent()->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+            Outfit->SetRelativeLocationAndRotation(FVector::ZeroVector,FRotator::ZeroRotator);
+            GetCharacterMovement()->SetMovementMode(MOVE_Walking);
+            Stamina=100.f; FleeLeft=0; NextStop();
+        }
+        return;
+    }
+    ThinkTimer-=Dt;
+    if (ThinkTimer<=0.f) { ThinkTimer=.37f; Decide(.37f); }
+    TurnToSpeaker(Dt);
+    Motion.Update(*this, Dt);
+    if (GetActorLocation().Z<-1700.f) { SetActorLocation(Home,false,nullptr,ETeleportType::TeleportPhysics); NextStop(); }
+    if (Phase<=0.f && FVector::DistSquared2D(GetActorLocation(),Goal)>FMath::Square(bChasing?115.f:60.f))
+        AddMovementInput((Goal-GetActorLocation()).GetSafeNormal2D(),1.f,true);
+}

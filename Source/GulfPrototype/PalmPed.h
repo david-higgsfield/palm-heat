@@ -1,0 +1,49 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "GameFramework/Character.h"
+#include "PalmMotion.h"
+#include "PalmPortSeams.h"
+#include "PalmPed.generated.h"
+
+class AGulfCharacter;
+class USkeletalMeshComponent;
+
+UENUM()
+enum class EPalmRole : uint8 { Resident, Beachgoer, Vendor, Lifeguard, Waiter, Musician, Officer, Swat };
+
+UCLASS()
+class GULFPROTOTYPE_API APalmPed : public ACharacter
+{
+    GENERATED_BODY()
+public:
+    APalmPed();
+    bool InitializePed(int32 Preset, EPalmRole Role, FVector Along, AGulfCharacter* Hero);
+    void Alarm(const FVector& Location);
+    void Speak(AGulfCharacter* Hero, bool bFriendly);
+    virtual void Tick(float DeltaSeconds) override;
+    virtual float TakeDamage(float Value, const FDamageEvent& Event, AController* Source, AActor* Causer) override;
+    UFUNCTION(BlueprintPure) int32 GetRosterIndex() const { return Index; }
+    UFUNCTION(BlueprintPure) EPalmRole GetRole() const { return Role; }
+    bool IsOfficer() const { return Role == EPalmRole::Officer || Role == EPalmRole::Swat; }
+    bool IsAvailable() const { return Stamina > 0.f; }
+    FString ContextLabel() const;
+private:
+    friend struct FPalmFightPort; friend struct FPalmCrowdPort;
+    friend struct FPalmFightState; friend struct FPalmCrowdState;
+    TSharedPtr<FPalmFightState> FightPort;
+    TSharedPtr<FPalmCrowdState> CrowdPort;
+    enum class EReplyState : uint8 { None, Stopping, Talking };
+    EReplyState ReplyState = EReplyState::None;
+    UPROPERTY(Transient) FPalmMotionDriver Motion;
+    UPROPERTY() TObjectPtr<USkeletalMeshComponent> Outfit;
+    TWeakObjectPtr<AGulfCharacter> Player;
+    EPalmRole Role = EPalmRole::Resident;
+    FVector Home, Along, Goal, LastPosition;
+    float Stamina = 100.f, ThinkTimer = 0.f, Phase = 0.f, FleeLeft = 0.f, Recovery = 0.f, Contact = 0.f;
+    int32 Index = INDEX_NONE, Leg = 0;
+    bool bChasing = false, bFollowing = false;
+    void Decide(float Step);
+    void NextStop();
+    void TurnToSpeaker(float DeltaSeconds);
+};

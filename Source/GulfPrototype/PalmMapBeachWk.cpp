@@ -1,0 +1,697 @@
+#include "PalmMapBeachWk.h"
+
+#include "PalmAction.h"
+#include "PalmCrowd.h"
+#include "PalmMap.h"
+#include "GulfCharacter.h"
+#include "Components/CapsuleComponent.h"
+#include "Engine/AssetManager.h"
+#include "Engine/StreamableManager.h"
+#include "Components/PrimitiveComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/World.h"
+#include "HAL/IConsoleManager.h"
+#include "Materials/MaterialInterface.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+
+namespace
+{
+
+struct FMark { uint8 Kind; float X, Y, Z, Yaw; };
+const FMark Marks[] = {
+#include "PalmMapBeach_Walk.inl"
+};
+struct FWalkStrip { int32 Id, Tier; float X0, Y0, Z0, X1, Y1, Z1, Half, Clear, Dip; };
+const FWalkStrip Strips[] = {
+#define PALM_WALK_STRIP(Id, Tier, X0, Y0, Z0, X1, Y1, Z1, Half, Clear, Dip) {Id, Tier, X0, Y0, Z0, X1, Y1, Z1, Half, Clear, Dip},
+#include "PalmMapBeach_Walk.inl"
+#undef PALM_WALK_STRIP
+};
+struct FWalkRow { int32 I; float X, Y, Z, Yaw; };
+const FWalkRow StartRow[] = {
+#define PALM_WALK_STARTROW(I, X, Y, Z, Yaw) {I, X, Y, Z, Yaw},
+#include "PalmMapBeach_Walk.inl"
+#undef PALM_WALK_STARTROW
+};
+struct FWalkTerrace { int32 Id; float X0, Y0, X1, Y1, Z; int32 Tables, Chairs; };
+const FWalkTerrace Terraces[] = {
+#define PALM_WALK_TERRACE(Id, X0, Y0, X1, Y1, Z, Tables, Chairs) {Id, X0, Y0, X1, Y1, Z, Tables, Chairs},
+#include "PalmMapBeach_Walk.inl"
+#undef PALM_WALK_TERRACE
+};
+
+constexpr float kRoadX0 = -640.f, kRoadX1 = 840.f, kRoadY0 = -24650.f, kRoadY1 = 40740.f;
+constexpr float kStripY0 = -25500.f, kStripY1 = 42500.f;
+constexpr float kViewAhead = 2000.f;
+constexpr int32 kRow = 7;
+constexpr int32 kKinds = 16;
+
+static const int32 GPalmWalkCountDefault = 30;
+
+TAutoConsoleVariable<int32> CVarWalkCount(TEXT("palm.Walk.Count"), GPalmWalkCountDefault,
+    TEXT("The Beach City map: how many of the roster of 60 are made (roster numbers 0..n-1). Read when the population is made; start switch -PalmWalkCount=."));
+TAutoConsoleVariable<int32> CVarWalkPlan(TEXT("palm.Walk.Plan"), 1,
+    TEXT("The Beach City map: 0 = everybody but the police walks a stand of the main strip's pavements, the nearest to his start first; ")
+    TEXT("1 = the roster's roles on the table's rows (strip, terraces, beach, boards, dunes, junctions). Read when the population is made; start switch -PalmWalkPlan=."));
+TAutoConsoleVariable<float> CVarWalkCensus(TEXT("palm.Walk.Census"), 0.f,
+    TEXT("The Beach City map: above 0 = every that many seconds of game time one line PALM_WALK census and one line PALM_WALK row per walker (who stands on what). Start switch -PalmWalkCensus=."));
+
+TAutoConsoleVariable<float> CVarWalkFirstRun(TEXT("palm.Walk.FirstRun"), 2600.f,
+    TEXT("The Beach City map: above 0 = no walker's way comes within 1.5 m of the line from his start that many cm straight ahead (his first run stays free; ")
+    TEXT("2600 = up to the planter that ends his free lane). 0 = two walkers of the table's start row pace on his own line 4 to 31 m ahead, as on the old map ")
+    TEXT("(in the start view they stand hidden behind his own body). Read when the population is made; start switch -PalmWalkFirstRun=."));
+
+TAutoConsoleVariable<int32> CVarWalkFill(TEXT("palm.Walk.Fill"), 1,
+    TEXT("The Beach City map, how the roster is made at the start: 0 = at the game's own pace (one walker every 0.18 s, each mesh asked for when his turn comes: people appear during the first seconds of the picture), ")
+    TEXT("1 = those whose place lies within palm.Walk.FillNear of the middle of his first picture are made while the picture is still held black (their meshes asked for in one go, up to four walkers a frame), the others after it at the game's own pace, ")
+    TEXT("2 = everybody while the picture is held (it is held longer). Read when the population is made; start switch -PalmWalkFill=."));
+TAutoConsoleVariable<float> CVarWalkFillNear(TEXT("palm.Walk.FillNear"), 7000.f,
+    TEXT("The Beach City map, palm.Walk.Fill 1: cm from the middle of his first picture (20 m ahead of his start) within which a walker is made before the picture comes. Start switch -PalmWalkFillNear=."));
+
+TAutoConsoleVariable<float> CVarWalkStroll(TEXT("palm.Walk.Stroll"), 0.f,
+    TEXT("The Beach City map, plan 1: above 0 = the residents of the strip do not pace the old stretch of 14 to 19 m at a stand: each walks a way of his own along one of the table's ")
+    TEXT("free strips of the main strip's two pavements, up to that many cm long (9000 = 90 m), to and fro; he begins at the point of it nearest to the middle of the first picture. ")
+    TEXT("0 = the old stretches (the default). Read when the population is made; start switch -PalmWalkStroll=."));
+
+bool GActive = false, GRosterEnded = false, GReadySaid = false, GRingSaid = false;
+int32 GCount = 60, GPlan = 1, GCensusNo = 0, GNotMade = 0;
+double GNextCensus = -1.;
+constexpr double kKeepApart = 150.;
+
+struct FAssign
+{
+    EPalmRole Role = EPalmRole::Resident;
+    int32 Kind = 2, Row = INDEX_NONE;
+    FVector P = FVector::ZeroVector, Along = FVector::ForwardVector;
+    bool bCrowded = false;
+    bool bStroll = false;
+    float Extent = 0.f;
+    FVector Stand = FVector::ZeroVector;
+};
+constexpr int32 kStrollKind = 20;
+TArray<FAssign> GAssign;
+int32 GRowUsed = 0, GPassedOver = 0, GCrowded = 0, GSpareStands = 0;
+int32 GStrolls = 0, GStrollsOffered = 0;
+int32 GFill = 1, GNear = 0;
+int32 GRowsOffered[kKinds] = {};
+
+struct FKnown
+{
+    TWeakObjectPtr<const APalmPed> Ped;
+    int32 I = 0, Kind = 0, Row = INDEX_NONE;
+    EPalmRole Role = EPalmRole::Resident;
+    FVector Home = FVector::ZeroVector, Along = FVector::ForwardVector, Last = FVector::ZeroVector, Prev = FVector::ZeroVector;
+    float Extent = 0.f, Travel = 0.f;
+};
+TArray<FKnown> GKnown;
+TSharedPtr<FStreamableHandle> GPrefetch;
+
+EPalmRole RosterRole(int32 I)
+{
+    if (I == 16 || I == 46) return EPalmRole::Swat;
+    if (I % 9 == 3) return EPalmRole::Officer;
+    if (I % 12 == 1) return EPalmRole::Vendor;
+    if (I % 23 == 9) return EPalmRole::Lifeguard;
+    if (I % 19 == 11) return EPalmRole::Waiter;
+    if (I % 27 == 14) return EPalmRole::Musician;
+    if (I % 4 == 2) return EPalmRole::Beachgoer;
+    return EPalmRole::Resident;
+}
+int32 KindFor(EPalmRole Role)
+{
+    switch (Role)
+    {
+        case EPalmRole::Vendor: return 7;
+        case EPalmRole::Lifeguard: return 12;
+        case EPalmRole::Waiter: return 13;
+        case EPalmRole::Beachgoer: return 4;
+        case EPalmRole::Officer: case EPalmRole::Swat: return 15;
+        default: return 2;
+    }
+}
+float ExtentFor(EPalmRole Role, int32 Preset)
+{
+    if (Role == EPalmRole::Vendor || Role == EPalmRole::Lifeguard || Role == EPalmRole::Musician) return 0.f;
+    return Role == EPalmRole::Waiter ? 220.f : Role == EPalmRole::Beachgoer ? 340.f : 680.f + (Preset % 5) * 73.f;
+}
+const TCHAR* RoleName(EPalmRole Role)
+{
+    switch (Role)
+    {
+        case EPalmRole::Beachgoer: return TEXT("beach");
+        case EPalmRole::Vendor: return TEXT("vendor");
+        case EPalmRole::Lifeguard: return TEXT("lifeguard");
+        case EPalmRole::Waiter: return TEXT("terrace");
+        case EPalmRole::Musician: return TEXT("musician");
+        case EPalmRole::Officer: return TEXT("officer");
+        case EPalmRole::Swat: return TEXT("swat");
+        default: return TEXT("resident");
+    }
+}
+
+double SegmentsApart2D(const FVector& A0, const FVector& A1, const FVector& B0, const FVector& B1)
+{
+    FVector PA, PB;
+    FMath::SegmentDistToSegmentSafe(FVector(A0.X, A0.Y, 0.), FVector(A1.X, A1.Y, 0.), FVector(B0.X, B0.Y, 0.), FVector(B1.X, B1.Y, 0.), PA, PB);
+    return FVector::Dist(PA, PB);
+}
+
+float LongestExtent(EPalmRole Role)
+{
+    return FMath::Max(ExtentFor(Role, 4), ExtentFor(Role, 0));
+}
+
+void BuildPlan(const FVector& Start, float StartYaw, float FirstRun, float FillNear, float Stroll, int32 Total)
+{
+    GSpareStands = 0;
+
+    const FVector Centre = Start + FRotator(0.f, StartYaw, 0.f).Vector() * kViewAhead;
+    const auto Sq = [&Centre](int32 J) { return FMath::Square(Marks[J].X - Centre.X) + FMath::Square(Marks[J].Y - Centre.Y); };
+    const auto OnStrip = [](int32 J) { return Marks[J].X > -1300.f && Marks[J].X < 1500.f; };
+    TArray<int32> Offer[kKinds];
+    for (int32 Kind = 1; Kind < kKinds; ++Kind)
+    {
+        TArray<int32> All;
+        for (int32 J = 0; J < UE_ARRAY_COUNT(Marks); ++J)
+            if (Marks[J].Kind == Kind) All.Add(J);
+        if (Kind == 2)
+        {
+
+            TArray<int32> Main, Rest;
+            for (int32 J : All) (OnStrip(J) ? Main : Rest).Add(J);
+            for (int32 J = 0; J < UE_ARRAY_COUNT(Marks); ++J)
+            {
+                const FMark& M = Marks[J];
+                const bool bPavement = (M.X >= -1260.f && M.X <= -640.f) || (M.X >= 840.f && M.X <= 1420.f);
+                if (M.Kind == 0 && bPavement && M.Y > kStripY0 && M.Y < kStripY1 && FMath::Abs(M.Z) < 5.f && FMath::Abs(FMath::Abs(M.Yaw) - 90.f) < 1.f) { Main.Add(J); ++GSpareStands; }
+            }
+            Main.StableSort([&Sq](int32 A, int32 B) { return Sq(A) < Sq(B); });
+
+            int32 BeachSide = 0;
+            for (int32 J : Main)
+                if (GPlan == 0 || Marks[J].X < 0.f || Sq(J) < FMath::Square(6000.) || (BeachSide++ % 2) == 0) Offer[Kind].Add(J);
+            Offer[Kind].Append(Rest);
+        }
+        else if (All.Num())
+        {
+            const bool bStripFirst = Kind == 13 || Kind == 7;
+            All.StableSort([&Sq, &OnStrip, bStripFirst](int32 A, int32 B)
+            {
+                const int32 TA = bStripFirst && !OnStrip(A) ? 1 : 0, TB = bStripFirst && !OnStrip(B) ? 1 : 0;
+                return TA != TB ? TA < TB : Sq(A) < Sq(B);
+            });
+            const float Apart = Kind == 13 ? 600.f : Kind == 4 ? 1200.f : Kind == 7 ? 4000.f : 0.f;
+            TArray<int32> Rest;
+            for (int32 J : All)
+            {
+                bool bNear = false;
+                for (int32 T : Offer[Kind])
+                    if (FMath::Square(Marks[J].X - Marks[T].X) + FMath::Square(Marks[J].Y - Marks[T].Y) < FMath::Square(Apart)) { bNear = true; break; }
+                (bNear ? Rest : Offer[Kind]).Add(J);
+            }
+            Offer[Kind].Append(Rest);
+        }
+        GRowsOffered[Kind] = Offer[Kind].Num();
+    }
+    struct FWay { FVector A, B; };
+    TArray<FWay> Ways;
+    TSet<int32> Taken;
+    const auto KeepsClear = [&Ways](const FVector& A, const FVector& B)
+    {
+        for (const FWay& Other : Ways)
+            if (SegmentsApart2D(A, B, Other.A, Other.B) < kKeepApart) return false;
+        return true;
+    };
+    GAssign.Reset();
+    GAssign.SetNum(FMath::Max(Total, 60));
+    GRowUsed = GPassedOver = GCrowded = GStrolls = 0;
+
+    if (FirstRun > 0.f) Ways.Add({Start, Start + FRotator(0.f, StartYaw, 0.f).Vector() * FirstRun});
+
+    for (const FWalkRow& Row : StartRow)
+    {
+        if (!GAssign.IsValidIndex(Row.I)) continue;
+        const EPalmRole Was = RosterRole(Row.I);
+        const FVector Dir = FRotator(0.f, Row.Yaw, 0.f).Vector();
+        const FVector P(Row.X, Row.Y, Row.Z);
+        const float E = LongestExtent(Was);
+        if (!KeepsClear(P - Dir * E, P + Dir * E)) continue;
+        FAssign& A = GAssign[Row.I];
+        A.Role = Was; A.Kind = -1; A.Row = Row.I; A.P = P; A.Along = Dir;
+        Ways.Add({P - Dir * E, P + Dir * E});
+        ++GRowUsed;
+    }
+
+    int32 Residents = 0;
+    for (int32 I = 0; I < GAssign.Num(); ++I)
+    {
+        FAssign& A = GAssign[I];
+        if (A.Kind < 0) continue;
+        const EPalmRole Was = RosterRole(I);
+        const bool bPolice = Was == EPalmRole::Officer || Was == EPalmRole::Swat;
+        A.Role = Was;
+        if (GPlan == 0) A.Role = bPolice ? Was : EPalmRole::Resident;
+        else if (Was == EPalmRole::Resident && (Residents++ % 3) == 1) A.Role = EPalmRole::Waiter;
+        A.Kind = GPlan == 0 ? 2 : KindFor(A.Role);
+        if (!Offer[A.Kind].Num()) A.Kind = 2;
+        if (Stroll > 0.f && GPlan != 0 && A.Role == EPalmRole::Resident) A.Kind = kStrollKind;
+    }
+
+    struct FStrollWay { FVector P, Dir, Stand; float Extent; int32 Strip; bool bTaken; };
+    TArray<FStrollWay> Strolls;
+    if (Stroll > 0.f)
+        for (const FWalkStrip& S : Strips)
+        {
+            if (S.Tier != 0 && S.Tier != 1) continue;
+            const FVector A0(S.X0, S.Y0, S.Z0), A1(S.X1, S.Y1, S.Z1);
+            const double L = FVector::Dist2D(A0, A1);
+            const double Use = L - 60.;
+            if (Use < 1360.) continue;
+            const int32 N = FMath::Max(1, FMath::CeilToInt32((Use + 300.) / (double(Stroll) + 300.)));
+            const double Each = (Use - 300. * (N - 1)) / N;
+            if (Each < 1360.) continue;
+            const FVector Dir = (A1 - A0).GetSafeNormal2D();
+            for (int32 K = 0; K < N; ++K)
+            {
+                FStrollWay W;
+                W.Extent = float(Each * .5);
+                W.P = A0 + (A1 - A0) * ((30. + K * (Each + 300.) + Each * .5) / L);
+                W.Dir = Dir;
+                W.Stand = W.P + Dir * FMath::Clamp(FVector::DotProduct(Centre - W.P, Dir), -double(W.Extent) + 60., double(W.Extent) - 60.);
+                W.Strip = S.Id;
+                W.bTaken = false;
+                Strolls.Add(W);
+            }
+        }
+    Strolls.StableSort([&Centre](const FStrollWay& A, const FStrollWay& B) { return FVector::DistSquared2D(A.Stand, Centre) < FVector::DistSquared2D(B.Stand, Centre); });
+    GStrollsOffered = Strolls.Num();
+
+    for (int32 Phase = 0; Phase < 4; ++Phase)
+        for (int32 I = 0; I < GAssign.Num(); ++I)
+        {
+            FAssign& A = GAssign[I];
+            if (A.Kind < 0 || (A.Kind == 13 ? 0 : A.Kind == kStrollKind ? 1 : A.Kind == 2 ? 2 : 3) != Phase) continue;
+            if (A.Kind == kStrollKind)
+            {
+
+                FStrollWay* Way = nullptr;
+                for (FStrollWay& W : Strolls)
+                    if (!W.bTaken && KeepsClear(W.P - W.Dir * W.Extent, W.P + W.Dir * W.Extent)) { Way = &W; break; }
+                if (!Way) { A.Kind = 2; continue; }
+                Way->bTaken = true;
+                A.bStroll = true; A.Row = Way->Strip; A.P = Way->P; A.Along = Way->Dir; A.Extent = Way->Extent; A.Stand = Way->Stand;
+                Ways.Add({A.P - A.Along * A.Extent, A.P + A.Along * A.Extent});
+                ++GStrolls;
+                continue;
+            }
+            const float E = LongestExtent(A.Role);
+            const float Lead = A.Role == EPalmRole::Beachgoer ? 110.f : 85.f;
+            int32 Pick = INDEX_NONE, FirstUntaken = INDEX_NONE;
+            for (int32 J : Offer[A.Kind])
+            {
+                if (Taken.Contains(J)) continue;
+                if (FirstUntaken == INDEX_NONE) FirstUntaken = J;
+                const FVector Dir = FRotator(0.f, Marks[J].Yaw, 0.f).Vector();
+                const FVector P = FVector(Marks[J].X, Marks[J].Y, Marks[J].Z) + Dir * Lead;
+                if (KeepsClear(P - Dir * E, P + Dir * E)) { Pick = J; break; }
+                ++GPassedOver;
+            }
+            if (Pick == INDEX_NONE)
+            {
+
+                Pick = FirstUntaken != INDEX_NONE ? FirstUntaken : Offer[A.Kind][I % Offer[A.Kind].Num()];
+                A.bCrowded = true;
+                ++GCrowded;
+            }
+            Taken.Add(Pick);
+            const FVector Dir = FRotator(0.f, Marks[Pick].Yaw, 0.f).Vector();
+            A.Row = Pick; A.Along = Dir;
+            A.P = FVector(Marks[Pick].X, Marks[Pick].Y, Marks[Pick].Z) + Dir * Lead;
+            Ways.Add({A.P - Dir * E, A.P + Dir * E});
+        }
+
+    GAssign.StableSort([&Centre](const FAssign& A, const FAssign& B) { return FVector::DistSquared2D(A.bStroll ? A.Stand : A.P, Centre) < FVector::DistSquared2D(B.bStroll ? B.Stand : B.P, Centre); });
+    GNear = 0;
+    for (const FAssign& A : GAssign)
+        if (FVector::DistSquared2D(A.bStroll ? A.Stand : A.P, Centre) < FMath::Square(double(FillNear))) ++GNear;
+}
+
+enum class EFloor : uint8 { Pavement, Tile, TerraceFloor, Path, Sand, Road, Bed, Other, None, Count };
+const TCHAR* FloorName(EFloor F)
+{
+    static const TCHAR* Names[] = {TEXT("pavement"), TEXT("plaza_tile"), TEXT("terrace_floor"), TEXT("promenade_path"), TEXT("landscape"), TEXT("CARRIAGEWAY"), TEXT("PLANTER_BED"), TEXT("OTHER"), TEXT("NO_FLOOR")};
+    return Names[int32(F)];
+}
+
+EFloor Classify(const FString& Mesh, const FString& Mat)
+{
+    if (Mesh.IsEmpty()) return EFloor::None;
+    if (Mesh == TEXT("Landscape")) return EFloor::Sand;
+    if (Mesh.StartsWith(TEXT("SM_Road")) || Mesh.StartsWith(TEXT("SM_CrossRoad")) || Mesh.StartsWith(TEXT("SM_T_Junction")) || Mesh.StartsWith(TEXT("SM_BackStreet"))
+        || Mat.Contains(TEXT("Asphalt"))) return EFloor::Road;
+    if (Mat == TEXT("MI_Planter_Sidewalk") || Mat == TEXT("MI_Stones01") || Mat == TEXT("MI_Grass")) return EFloor::Bed;
+    if (Mesh.StartsWith(TEXT("SM_ConcretePath"))) return EFloor::Path;
+    const bool bFamily = (Mesh.StartsWith(TEXT("SM_Street_")) || Mesh.StartsWith(TEXT("SM_StreetCorner")) || Mesh.StartsWith(TEXT("SM_Floor01_")) || Mesh.StartsWith(TEXT("SM_Floor_")))
+        && !Mesh.Contains(TEXT("Ramp"));
+    if (!bFamily) return EFloor::Other;
+    if (Mat == TEXT("MI_RoadMarkings")) return Mesh.Contains(TEXT("DroppedCurb")) ? EFloor::Pavement : EFloor::Road;
+    if (Mesh.StartsWith(TEXT("SM_Street_Sidewalk"))) return EFloor::Tile;
+    if (Mesh.StartsWith(TEXT("SM_Floor"))) return EFloor::TerraceFloor;
+    return EFloor::Pavement;
+}
+FString NameOf(const UPrimitiveComponent* Comp)
+{
+    if (!Comp) return FString();
+    if (const UStaticMeshComponent* Mesh = Cast<UStaticMeshComponent>(Comp))
+        return Mesh->GetStaticMesh() ? Mesh->GetStaticMesh()->GetName() : FString(TEXT("StaticMeshWithoutMesh"));
+    const FString Class = Comp->GetClass()->GetName();
+    return Class.Contains(TEXT("Landscape")) ? FString(TEXT("Landscape")) : Class;
+}
+struct FFloorHit
+{
+    bool bHit = false;
+    float Z = 0.f;
+    FString Mesh, Mat, Over;
+};
+
+FFloorHit FloorUnder(UWorld* World, const FVector& Feet, const AActor* Ignore)
+{
+    FFloorHit Out;
+    FCollisionQueryParams Params(SCENE_QUERY_STAT(PalmBeachWalkFloor), true, Ignore);
+    Params.bReturnFaceIndex = true;
+    for (int32 Pass = 0; Pass < 2; ++Pass)
+    {
+        FHitResult Hit;
+        if (!World->LineTraceSingleByObjectType(Hit, Feet + FVector(0., 0., 60.), Feet - FVector(0., 0., 400.), FCollisionObjectQueryParams(ECC_WorldStatic), Params)) break;
+        const UPrimitiveComponent* Comp = Hit.GetComponent();
+        FString Mesh = NameOf(Comp), Mat;
+        int32 Section = 0;
+        if (Comp && Hit.FaceIndex != INDEX_NONE)
+            if (const UMaterialInterface* Material = Comp->GetMaterialFromCollisionFaceIndex(Hit.FaceIndex, Section)) Mat = Material->GetName();
+        if (Pass == 0 && Comp && Classify(Mesh, Mat) == EFloor::Other)
+        {
+            Out.Over = Mesh;
+            Params.AddIgnoredComponent(Comp);
+            Out.bHit = true; Out.Z = Hit.ImpactPoint.Z; Out.Mesh = Mesh; Out.Mat = Mat;
+            continue;
+        }
+        Out.bHit = true; Out.Z = Hit.ImpactPoint.Z; Out.Mesh = Mesh; Out.Mat = Mat;
+        break;
+    }
+    if (Out.Over == Out.Mesh) Out.Over.Reset();
+    return Out;
+}
+
+FString BodyIn(UWorld* World, const FVector& OnFloor, const AActor* Ignore)
+{
+    FCollisionQueryParams Params(SCENE_QUERY_STAT(PalmBeachWalkBody), true, Ignore);
+    FHitResult Hit;
+    const FVector Centre = OnFloor + FVector(0., 0., 113.);
+    if (!World->SweepSingleByObjectType(Hit, Centre + FVector(0., 0., 1.), Centre, FQuat::Identity, FCollisionObjectQueryParams(ECC_WorldStatic), FCollisionShape::MakeCapsule(18.f, 73.f), Params))
+        return FString();
+    return NameOf(Hit.GetComponent());
+}
+
+void KeepRingOff()
+{
+    FPalmCrowd::NoHeroLook();
+    static IConsoleVariable* Ring = IConsoleManager::Get().FindConsoleVariable(TEXT("palm.People"));
+    if (Ring && Ring->GetInt() != 0)
+    {
+        Ring->Set(0, ECVF_SetByConsole);
+        if (!GRingSaid) UE_LOG(LogTemp, Warning, TEXT("PALM_WALK the ring (palm.People 1) is refused on this map: its lanes are the old island's; the walkers stay where this map's table puts them"));
+        GRingSaid = true;
+    }
+}
+
+void Census(UWorld* World, const TArray<TObjectPtr<APalmPed>>& People, const AGulfCharacter* Hero)
+{
+    const double Now = World->GetTimeSeconds();
+    ++GCensusNo;
+    int32 ByFloor[int32(EFloor::Count)] = {};
+    int32 InThing = 0, Still = 0, Down = 0, Away = 0, Unknown = 0, Walkers = 0, MainRoad = 0;
+    for (const APalmPed* Ped : People)
+    {
+        if (!IsValid(Ped)) continue;
+        ++Walkers;
+        FKnown* Known = GKnown.FindByPredicate([Ped](const FKnown& K) { return K.Ped.Get() == Ped; });
+        if (!Known) ++Unknown;
+        const FVector At = Ped->GetActorLocation();
+        const float Half = Ped->GetCapsuleComponent() ? Ped->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 92.f;
+        const FVector Feet = At - FVector(0., 0., Half);
+        const FFloorHit Floor = FloorUnder(World, Feet, Ped);
+        EFloor Class = Floor.bHit ? Classify(Floor.Mesh, Floor.Mat) : EFloor::None;
+        const bool bMainRoad = At.X > kRoadX0 && At.X < kRoadX1 && At.Y > kRoadY0 && At.Y < kRoadY1;
+        if (bMainRoad) { ++MainRoad; Class = EFloor::Road; }
+        ++ByFloor[int32(Class)];
+        const FString In = Floor.bHit ? BodyIn(World, FVector(At.X, At.Y, Floor.Z), Ped) : FString();
+        if (!In.IsEmpty()) ++InThing;
+        const bool bDown = !Ped->IsAvailable();
+        if (bDown) ++Down;
+        const EPalmRole Role = Ped->GetRole();
+        const bool bStands = Role == EPalmRole::Vendor || Role == EPalmRole::Lifeguard || Role == EPalmRole::Musician;
+        const float Moved = Known ? Known->Travel : -1.f;
+        const float FromHome = Known ? float(FVector::Dist2D(At, Known->Home)) : -1.f;
+        const bool bStill = Known && GCensusNo > 1 && !bStands && !bDown && Moved < 20.f;
+        if (bStill) ++Still;
+        if (Known && FromHome > Known->Extent + 600.f) ++Away;
+        UE_LOG(LogTemp, Display, TEXT("PALM_WALK row n=%d i=%d preset=%d role=%s kind=%d at=(%.0f,%.0f,%.0f) floor=%s|%s class=%s floor_z=%.1f feet_over_floor=%.1f over=%s in=%s speed=%.0f walked_cm=%.0f from_home_cm=%.0f way_cm=%.0f%s%s%s"),
+            GCensusNo, Known ? Known->I : -1, Ped->GetRosterIndex(), RoleName(Role), Known ? Known->Kind : -9, At.X, At.Y, At.Z,
+            Floor.bHit ? *Floor.Mesh : TEXT("-"), Floor.Mat.IsEmpty() ? TEXT("-") : *Floor.Mat, FloorName(Class), Floor.bHit ? Floor.Z : 0.f, Floor.bHit ? float(Feet.Z - Floor.Z) : 0.f,
+            Floor.Over.IsEmpty() ? TEXT("-") : *Floor.Over, In.IsEmpty() ? TEXT("-") : *In, float(Ped->GetVelocity().Size2D()), Moved, FromHome, Known ? 2.f * Known->Extent : -1.f,
+            bMainRoad ? TEXT(" BETWEEN_THE_STRIPS_KERBS") : TEXT(""), bStill ? TEXT(" STILL") : TEXT(""), bDown ? TEXT(" DOWN") : TEXT(""));
+        if (Known) { Known->Last = At; Known->Travel = 0.f; }
+    }
+    const FVector HeroAt = Hero ? Hero->GetActorLocation() : FVector::ZeroVector;
+    UE_LOG(LogTemp, Display, TEXT("PALM_WALK census n=%d t=%.1f walkers=%d asked=%d plan=%d pavement=%d plaza_tile=%d terrace_floor=%d promenade_path=%d landscape=%d ON_CARRIAGEWAY=%d (between_the_strips_kerbs=%d) IN_PLANTER_BED=%d on_other=%d no_floor=%d INSIDE_A_THING=%d still_since_last=%d down=%d far_from_his_way=%d not_known=%d hero=(%.0f,%.0f,%.0f) wanted=%d"),
+        GCensusNo, Now, Walkers, GCount, GPlan, ByFloor[int32(EFloor::Pavement)], ByFloor[int32(EFloor::Tile)], ByFloor[int32(EFloor::TerraceFloor)], ByFloor[int32(EFloor::Path)],
+        ByFloor[int32(EFloor::Sand)], ByFloor[int32(EFloor::Road)], MainRoad, ByFloor[int32(EFloor::Bed)], ByFloor[int32(EFloor::Other)], ByFloor[int32(EFloor::None)], InThing, Still, Down, Away, Unknown,
+        HeroAt.X, HeroAt.Y, HeroAt.Z, Hero ? Hero->GetWantedLevel() : 0);
+}
+}
+
+void PalmBeachWalk::Begin(UWorld* World)
+{
+    const FPalmMapRecord& Map = PalmMap::Of(World);
+    GActive = Map.bPeople && FCString::Strcmp(Map.Key, TEXT("CityBeachStrip")) == 0;
+    GKnown.Reset();
+    GRosterEnded = GReadySaid = GRingSaid = false;
+    GCensusNo = 0; GNotMade = 0; GNextCensus = -1.;
+    if (!GActive) return;
+    int32 Count = 0, Plan = 0;
+    float Every = 0.f;
+    if (FParse::Value(FCommandLine::Get(), TEXT("-PalmWalkCount="), Count)) CVarWalkCount->Set(Count, ECVF_SetByCommandline);
+    if (FParse::Value(FCommandLine::Get(), TEXT("-PalmWalkPlan="), Plan)) CVarWalkPlan->Set(Plan, ECVF_SetByCommandline);
+    if (FParse::Value(FCommandLine::Get(), TEXT("-PalmWalkCensus="), Every)) CVarWalkCensus->Set(Every, ECVF_SetByCommandline);
+    GCount = FMath::Clamp(CVarWalkCount.GetValueOnGameThread(), 0, 60);
+    GPlan = CVarWalkPlan.GetValueOnGameThread() != 0 ? 1 : 0;
+    float FirstRun = 0.f;
+    if (FParse::Value(FCommandLine::Get(), TEXT("-PalmWalkFirstRun="), FirstRun)) CVarWalkFirstRun->Set(FirstRun, ECVF_SetByCommandline);
+    FirstRun = FMath::Clamp(CVarWalkFirstRun.GetValueOnGameThread(), 0.f, 10000.f);
+    int32 Fill = 0;
+    float FillNear = 0.f;
+    if (FParse::Value(FCommandLine::Get(), TEXT("-PalmWalkFill="), Fill)) CVarWalkFill->Set(Fill, ECVF_SetByCommandline);
+    if (FParse::Value(FCommandLine::Get(), TEXT("-PalmWalkFillNear="), FillNear)) CVarWalkFillNear->Set(FillNear, ECVF_SetByCommandline);
+    GFill = FMath::Clamp(CVarWalkFill.GetValueOnGameThread(), 0, 2);
+    FillNear = FMath::Max(0.f, CVarWalkFillNear.GetValueOnGameThread());
+    float Stroll = 0.f;
+    if (FParse::Value(FCommandLine::Get(), TEXT("-PalmWalkStroll="), Stroll)) CVarWalkStroll->Set(Stroll, ECVF_SetByCommandline);
+    Stroll = FMath::Clamp(CVarWalkStroll.GetValueOnGameThread(), 0.f, 40000.f);
+    if (Stroll > 0.f) Stroll = FMath::Max(Stroll, 1400.f);
+    BuildPlan(Map.Start, Map.StartYaw, FirstRun, FillNear, Stroll, GetDefault<AGulfCharacter>()->GetPresetCount());
+    if (Stroll > 0.f)
+        UE_LOG(LogTemp, Display, TEXT("PALM_WALK stroll longest_way_cm=%.0f ways_from_the_strips=%d residents_on_long_ways=%d (the others pace a stand as before)"), Stroll, GStrollsOffered, GStrolls);
+    UE_LOG(LogTemp, Display, TEXT("PALM_WALK start map=%s count=%d plan=%d fill=%d (within %.0f cm of the middle of his first picture: %d of the roster) first_run_kept_free_cm=%.0f census_s=%.0f table: spots=%d strips=%d terraces=%d start_row=%d (used %d: the ways of the others run through them) rows_offered: stand=%d (%d of them the table's spare stands beside its start row) beach=%d board=%d dune=%d terrace_place=%d junction=%d rows_passed_over=%d (their way meets a way taken before) crowded=%d"),
+        *World->GetMapName(), GCount, GPlan, GFill, FillNear, GNear, FirstRun, CVarWalkCensus.GetValueOnGameThread(), int32(UE_ARRAY_COUNT(Marks)), int32(UE_ARRAY_COUNT(Strips)), int32(UE_ARRAY_COUNT(Terraces)), int32(UE_ARRAY_COUNT(StartRow)),
+        GRowUsed, GRowsOffered[2], GSpareStands, GRowsOffered[4], GRowsOffered[7], GRowsOffered[12], GRowsOffered[13], GRowsOffered[15], GPassedOver, GCrowded);
+}
+
+void PalmBeachWalk::End()
+{
+    GActive = false;
+    GKnown.Reset();
+    GAssign.Reset();
+    GPrefetch.Reset();
+}
+
+bool PalmBeachWalk::Active()
+{
+    return GActive;
+}
+
+bool PalmBeachWalk::Ready(UWorld* World)
+{
+    if (!World) return false;
+    if (GReadySaid) return true;
+
+    const FVector At(StartRow[0].X, StartRow[0].Y, StartRow[0].Z);
+    FHitResult Hit;
+    const bool bFloor = World->LineTraceSingleByObjectType(Hit, At + FVector(0., 0., 220.), At - FVector(0., 0., 700.),
+        FCollisionObjectQueryParams(ECC_WorldStatic), FCollisionQueryParams(SCENE_QUERY_STAT(PalmBeachWalkReady), false));
+    if (bFloor && !GReadySaid)
+    {
+        GReadySaid = true;
+
+        if (GFill > 0)
+        {
+            TArray<FSoftObjectPath> Paths;
+            const AGulfCharacter* Roster = GetDefault<AGulfCharacter>();
+            const int32 Total = Roster->GetPresetCount();
+            const int32 Ask = GFill >= 2 ? GCount : FMath::Min(GCount, GNear);
+            for (int32 I = 0; I < Total && I < Ask; ++I)
+            {
+                const int32 Index = Total >= 60 ? (I < 60 ? ((I + 1) * 17) % 60 : I) : I;
+                const FGulfPreset* Look = Roster->GetConfiguredPreset(Index);
+                if (Look && !Look->Asset.IsNull()) Paths.AddUnique(Look->Asset.ToSoftObjectPath());
+            }
+            if (Paths.Num()) GPrefetch = UAssetManager::GetStreamableManager().RequestAsyncLoad(Paths);
+        }
+        UE_LOG(LogTemp, Display, TEXT("PALM_WALK ready t=%.2f floor_z=%.1f on=%s picture_cover=%.2f (the roster begins: the map's pavement is there)"),
+            World->GetTimeSeconds(), Hit.ImpactPoint.Z, *NameOf(Hit.GetComponent()), UPalmMapStage::Cover(World));
+    }
+    return bFloor;
+}
+
+bool PalmBeachWalk::Hurry(UWorld* World, int32 NextIndex)
+{
+    return GActive && World && GFill > 0 && (GFill >= 2 || NextIndex < GNear) && UPalmMapStage::Cover(World) >= 1.f;
+}
+
+bool PalmBeachWalk::Makes(int32 I)
+{
+    return I < GCount;
+}
+
+EPalmRole PalmBeachWalk::RoleFor(int32 I)
+{
+    return GAssign.IsValidIndex(I) ? GAssign[I].Role : RosterRole(I);
+}
+
+void PalmBeachWalk::RosterSpot(int32 I, EPalmRole Role, FVector& P, FVector& Along)
+{
+    if (!GAssign.IsValidIndex(I)) { P = FVector(StartRow[0].X, StartRow[0].Y, StartRow[0].Z); Along = FVector::ForwardVector; return; }
+    P = GAssign[I].P;
+    Along = GAssign[I].Along;
+}
+
+void PalmBeachWalk::Made(int32 I, EPalmRole Role, APalmPed* Ped)
+{
+    if (!Ped) { ++GNotMade; UE_LOG(LogTemp, Warning, TEXT("PALM_WALK not_made i=%d role=%s"), I, RoleName(Role)); return; }
+    FKnown& K = GKnown.AddDefaulted_GetRef();
+    const FAssign Plan = GAssign.IsValidIndex(I) ? GAssign[I] : FAssign();
+    const FVector P = Plan.P;
+    K.Along = Plan.Along; K.Kind = Plan.Kind; K.Row = Plan.Row;
+    K.Ped = Ped;
+    K.I = I;
+    K.Role = Role;
+    K.Home = K.Last = K.Prev = Ped->GetActorLocation();
+    K.Extent = Plan.bStroll ? Plan.Extent : ExtentFor(Role, Ped->GetRosterIndex());
+
+    FHitResult Hit;
+    const bool bFloor = Ped->GetWorld()->LineTraceSingleByObjectType(Hit, P + FVector(0., 0., 220.), P - FVector(0., 0., 700.),
+        FCollisionObjectQueryParams(ECC_WorldStatic), FCollisionQueryParams(SCENE_QUERY_STAT(PalmBeachWalkMade), false, Ped));
+    const float Half = Ped->GetCapsuleComponent() ? Ped->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 92.f;
+    UE_LOG(LogTemp, Display, TEXT("PALM_WALK made i=%d preset=%d role=%s kind=%d row=%d place=(%.0f,%.0f,%.0f) yaw=%.0f way_cm=%.0f floor=%d floor_z=%.1f on=%s made_at=(%.0f,%.0f,%.0f) moved_when_made_cm=%.0f t=%.2f%s"),
+        I, Ped->GetRosterIndex(), RoleName(Role), K.Kind, K.Row, P.X, P.Y, P.Z, K.Along.Rotation().Yaw, 2.f * K.Extent, bFloor ? 1 : 0, bFloor ? Hit.ImpactPoint.Z : 0.f,
+        bFloor ? *NameOf(Hit.GetComponent()) : TEXT("-"), K.Home.X, K.Home.Y, K.Home.Z - Half, FVector::Dist2D(K.Home, P), Ped->GetWorld()->GetTimeSeconds(), Plan.bCrowded ? TEXT(" CROWDED_ROW") : TEXT(""));
+
+    if (Plan.bStroll)
+    {
+        const FVector Stand = PalmAction::Floor(Ped->GetWorld(), FVector(Plan.Stand.X, Plan.Stand.Y, P.Z), Half + 2.f, Ped);
+        Ped->SetActorLocation(Stand, false, nullptr, ETeleportType::TeleportPhysics);
+        K.Last = K.Prev = Ped->GetActorLocation();
+    }
+}
+
+float PalmBeachWalk::Extent(const FVector& Home, float Own)
+{
+    if (!GActive || !GStrolls) return Own;
+    for (const FAssign& A : GAssign)
+        if (A.bStroll && FVector::DistSquared2D(A.P, Home) < FMath::Square(80.)) return A.Extent;
+    return Own;
+}
+
+void PalmBeachWalk::RosterEnded(UWorld* World, int32 Total)
+{
+    if (GRosterEnded) return;
+    GRosterEnded = true;
+    GPrefetch.Reset();
+    int32 ByRole[8] = {};
+    int32 ByKind[kKinds + 1] = {};
+    int32 OnLongWays = 0;
+    for (const FKnown& K : GKnown)
+    {
+        ++ByRole[FMath::Clamp(int32(K.Role), 0, 7)];
+        if (K.Kind == kStrollKind) ++OnLongWays; else ++ByKind[K.Kind < 0 ? kKinds : FMath::Clamp(K.Kind, 0, kKinds - 1)];
+    }
+
+    int32 Pairs = 0, Cross = 0;
+    for (int32 A = 0; A < GKnown.Num(); ++A)
+        for (int32 B = A + 1; B < GKnown.Num(); ++B)
+        {
+            const FKnown& X = GKnown[A];
+            const FKnown& Y = GKnown[B];
+            ++Pairs;
+            const double Apart = SegmentsApart2D(X.Home - X.Along * X.Extent, X.Home + X.Along * X.Extent, Y.Home - Y.Along * Y.Extent, Y.Home + Y.Along * Y.Extent);
+            if (Apart >= 70.) continue;
+            ++Cross;
+            UE_LOG(LogTemp, Warning, TEXT("PALM_WALK ways_cross a=%d (%s kind %d row %d) b=%d (%s kind %d row %d) apart_cm=%.0f"),
+                X.I, RoleName(X.Role), X.Kind, X.Row, Y.I, RoleName(Y.Role), Y.Kind, Y.Row, Apart);
+        }
+    UE_LOG(LogTemp, Display, TEXT("PALM_WALK roster made=%d asked=%d of=%d not_made=%d plan=%d residents=%d terrace=%d beach=%d vendors=%d lifeguards=%d musicians=%d officers=%d swat=%d rows: start_row=%d long_way=%d strip_stand=%d terrace_place=%d beach_place=%d board=%d dune=%d junction=%d ways_checked_pairs=%d WAYS_THAT_CROSS=%d t=%.2f picture_cover=%.2f"),
+        GKnown.Num(), GCount, Total, GNotMade, GPlan, ByRole[int32(EPalmRole::Resident)], ByRole[int32(EPalmRole::Waiter)], ByRole[int32(EPalmRole::Beachgoer)], ByRole[int32(EPalmRole::Vendor)],
+        ByRole[int32(EPalmRole::Lifeguard)], ByRole[int32(EPalmRole::Musician)], ByRole[int32(EPalmRole::Officer)], ByRole[int32(EPalmRole::Swat)],
+        ByKind[kKinds], OnLongWays, ByKind[2], ByKind[13], ByKind[4], ByKind[7], ByKind[12], ByKind[15], Pairs, Cross, World ? World->GetTimeSeconds() : 0.f, World ? UPalmMapStage::Cover(World) : 0.f);
+}
+
+void PalmBeachWalk::PlacePickups(UWorld* World)
+{
+    if (!World) return;
+
+    const FPalmMapRecord& Map = PalmMap::Of(World);
+    struct FPick { const TCHAR* Type; FVector P; };
+    TArray<FPick, TInlineAllocator<8>> Places;
+    Places.Add(FPick{TEXT("medkit"), Map.Clinic + FVector(0., 300., 0.)});
+    Places.Add(FPick{TEXT("vest"), Map.Police + FVector(0., -300., 0.)});
+    const TCHAR* Types[] = {TEXT("cash"), TEXT("ammo"), TEXT("ammo"), TEXT("cash"), TEXT("medkit"), TEXT("cash")};
+    const int32 Stands[] = {1, 6, 13, 20, 29, 40};
+    TArray<int32> List;
+    for (int32 J = 0; J < UE_ARRAY_COUNT(Marks); ++J)
+        if (Marks[J].Kind == 2) List.Add(J);
+    for (int32 K = 0; K < UE_ARRAY_COUNT(Stands) && List.Num(); ++K)
+    {
+        const FMark& M = Marks[List[Stands[K] % List.Num()]];
+        Places.Add(FPick{Types[K], FVector(M.X, M.Y, M.Z)});
+    }
+    int32 Made = 0;
+    for (const FPick& Entry : Places)
+        if (APalmPickup* Pickup = World->SpawnActor<APalmPickup>(PalmAction::Floor(World, Entry.P, 58.f), FRotator::ZeroRotator))
+        {
+            Pickup->SetItem(FName(Entry.Type));
+            ++Made;
+        }
+    UE_LOG(LogTemp, Display, TEXT("PALM_WALK pickups made=%d of=%d (first-aid kit by the place a death ends, vest by the place an arrest ends, six on stands of the strip)"), Made, Places.Num());
+}
+
+void PalmBeachWalk::Tick(UWorld* World, const TArray<TObjectPtr<APalmPed>>& People, const AGulfCharacter* Hero, float DeltaSeconds)
+{
+    if (!GActive || !World) return;
+    KeepRingOff();
+    const float Every = CVarWalkCensus.GetValueOnGameThread();
+    if (Every <= 0.f) return;
+    for (FKnown& K : GKnown)
+        if (const APalmPed* Ped = K.Ped.Get())
+        {
+            const FVector At = Ped->GetActorLocation();
+            K.Travel += float(FVector::Dist2D(At, K.Prev));
+            K.Prev = At;
+        }
+    const double Now = World->GetTimeSeconds();
+    if (GNextCensus < 0.) GNextCensus = Now + Every;
+    if (Now < GNextCensus) return;
+    GNextCensus += Every;
+    if (GNextCensus < Now) GNextCensus = Now + Every;
+    Census(World, People, Hero);
+}
