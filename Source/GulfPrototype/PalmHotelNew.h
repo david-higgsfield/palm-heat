@@ -1,0 +1,184 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "PalmHotelNewDust.h"
+#include "Subsystems/WorldSubsystem.h"
+#include "PalmHotelNew.generated.h"
+
+class UInstancedStaticMeshComponent;
+class UMaterialInterface;
+class UStaticMesh;
+class UStaticMeshComponent;
+class UPhysicsConstraintComponent;
+class UPrimitiveComponent;
+
+namespace PalmHN
+{
+
+    struct FFace
+    {
+        TArray<FVector> P;
+        FVector N = FVector::UpVector;
+        uint8 Slot = 0;
+        bool bCut = false;
+    };
+    struct FPart
+    {
+        TArray<FFace> F;
+        TArray<FPlane> Own;
+        FBox Box = FBox(ForceInit);
+        FVector C = FVector::ZeroVector;
+        double Vol = 0.;
+    };
+    enum class ELayer : uint8 { Column, Beam, Slab, Brick, Inner, Ledge, Plaster, Glass, Fit, Count };
+    enum class EState : uint8 { Stands, Falls, Body, Gone };
+    struct FLink { int32 To; FVector At; double Area; };
+    struct FPiece
+    {
+        TArray<FPart> Parts;
+        TArray<FLink> Links;
+        FBox Box = FBox(ForceInit);
+        FVector C = FVector::ZeroVector;
+        double Vol = 0.;
+        ELayer Layer = ELayer::Brick;
+        EState State = EState::Stands;
+        int32 Batch = -1;
+        int32 Card = -1;
+        bool bAnchor = false;
+        bool bCut = false;
+        double Cost = 1.e9;
+        FVector Shift = FVector::ZeroVector;
+        FRotator Turn = FRotator::ZeroRotator;
+    };
+    struct FBatch
+    {
+        TArray<int32> Pieces;
+        TWeakObjectPtr<UStaticMeshComponent> Part;
+        bool bDirty = true;
+    };
+    struct FBody
+    {
+        TArray<int32> Pieces;
+        TWeakObjectPtr<UStaticMeshComponent> Part;
+        TWeakObjectPtr<UPhysicsConstraintComponent> Hinge;
+        FVector Rest = FVector::ZeroVector;
+        FVector LastV = FVector::ZeroVector;
+        double Born = 0., Still = 0., HingeUntil = 0., PassUntil = 0.;
+        double Size = 0.;
+        int32 Puffs = 0;
+        bool bLive = true;
+        bool bSolid = false; double LetUntil = 0., Wide = -1.; FVector Lies = FVector::ZeroVector;
+    };
+    struct FFallGroup { TArray<int32> Pieces; double At = 0.; FVector Hinge = FVector::ZeroVector; FVector HingeAxis = FVector::ZeroVector; bool bHinge = false; double HingeFor = 0.; bool bLean = false; };
+    struct FHit { FVector At; double Reach; double When; };
+    struct FCrumb { FVector X, V, W; FQuat Q; FVector3f S; int32 Kind; int32 Slot; int32 Bounces; bool bLive; };
+    struct FCrack { TArray<FVector> P; TArray<float> W; FVector N; };
+    struct FPuff { double At; FVector Where; float Scale; int32 Kind; float For; };
+}
+
+UCLASS()
+class UPalmHotelNew : public UTickableWorldSubsystem
+{
+    GENERATED_BODY()
+public:
+    static bool Wanted();
+    static UPalmHotelNew* Of(const UObject* WorldContext);
+    bool Stands() const { return bBuilt; }
+    double GetLastHitTime() const { return Hits.IsEmpty() ? -1. : Hits.Last().When; }
+
+    FBox2D Outline() const { FBox2D Box(ForceInit); if (bBuilt) for (const FVector& C : { FVector::ZeroVector, FVector(HouseW, HouseL, 0.) }) Box += FVector2D(ToWorld.TransformPosition(C)); return Box; }
+    FString Build(const FTransform& BlockToWorld);
+    FString BlastAt(const FVector& Where, float Radius);
+    virtual void Clear();
+    FString Facts() const;
+
+    UFUNCTION(BlueprintCallable, Category="PalmHotelNew", meta=(WorldContext="WorldContext"))
+    static FString Status(UObject* WorldContext);
+
+    virtual void Tick(float DeltaTime) override;
+    virtual TStatId GetStatId() const override { RETURN_QUICK_DECLARE_CYCLE_STAT(UPalmHotelNew, STATGROUP_Tickables); }
+    virtual bool DoesSupportWorldType(const EWorldType::Type Type) const override { return Type == EWorldType::Game || Type == EWorldType::PIE; }
+    virtual void Deinitialize() override;
+
+protected:
+    using ELayer = PalmHN::ELayer;
+    using EState = PalmHN::EState;
+
+    virtual void Design();
+
+    virtual FString SlotPath(int32 Slot) const;
+
+    static void DressRoom(UPrimitiveComponent* Card, bool bDark, uint32 Hash, int32 Window);
+    virtual bool OpenToCars() const { return false; }
+    virtual FName HolderTag() const { return TEXT("PalmHotelBlock"); }
+    FString BuildAt(const FTransform& At);
+    double HouseW = 2400., HouseL = 3000., HouseH = 2700.;
+    int32 GroundBatch = -1;
+    bool bAwake = false;
+
+    void DesignDetails();
+    int32 AddPrism(ELayer Layer, const TArray<FVector2D>& Poly, double Z0, double Z1, uint8 Side, uint8 Top, uint8 Bottom, int32 Batch, int32 Join = -1, int32 SlotOfSide = -1, uint8 SlotThere = 0);
+    int32 AddBox(ELayer Layer, const FVector& Min, const FVector& Max, uint8 Side, uint8 Top, uint8 Bottom, int32 Batch, int32 Join = -1);
+    int32 BatchOf(const FString& Name);
+    void Refresh(PalmHN::FPiece& Piece) const;
+
+    void Fracture(const TArray<int32>& Which, ELayer Layer, TFunctionRef<double(const FVector&)> SizeAt, int32 MostSites, TArray<int32>& Made);
+    bool Clip(PalmHN::FPart& Part, const FVector& N, double D, uint8 Slot) const;
+    void Connect();
+    void Weigh();
+    bool StandsAt(const FVector& P, uint32 LayerMask) const;
+    virtual void LoseCorners();
+    void DropTheUnheld(double Now, const FVector& Hit);
+    void MakeCracks(const PalmHN::FHit& Hit);
+    void MakeBars();
+
+    FVector Rough(const FVector& P, const PalmHN::FPart& Part, ELayer Layer) const;
+    float SootAt(const FVector& P) const;
+    void Emit(struct FPalmHNMesh& Out, const PalmHN::FPiece& Piece, const FVector& Origin, float Dust, bool bPose) const;
+    UStaticMesh* Finish(struct FPalmHNMesh& In, const TArray<int32>* Shapes, const FVector& Origin, double Shrink, bool bWhole);
+    void Rebuild(PalmHN::FBatch& Batch);
+    void RebuildDirty();
+    int32 MakeBody(const TArray<int32>& Which, const FTransform& At, const FVector& Rest, const FVector& V, const FVector& W);
+    bool Carried(const UStaticMeshComponent* Part) const;
+    void PassFor(int32 BodyIndex, double Seconds);
+    void Split(int32 BodyIndex);
+    void TendBodies(double Now, float Dt);
+
+    static bool Recorded();
+    void CarryHim(double Now);
+    FVector HeldAt = FVector::ZeroVector;
+    double HeldSince = 0., SaidAt = -10.;
+    int32 Carrying = 0, LetGo = 0;
+
+    void Crumbs(const FVector& Where, int32 Count, double Spread, const FVector& Push, double Speed, int32 Kind, float SizeLow, float SizeHigh);
+    void TendCrumbs(float Dt);
+    void Puff(const FVector& Where, float Scale, int32 Kind, float For);
+    void TendPuffs(double Now);
+    UStaticMeshComponent* NewPart(UStaticMesh* Mesh, bool bCollide);
+    double Clock() const;
+
+    UPROPERTY() TObjectPtr<AActor> Holder;
+    UPROPERTY() TArray<TObjectPtr<UMaterialInterface>> Slots;
+    UPROPERTY() TArray<TObjectPtr<UInstancedStaticMeshComponent>> CrumbParts;
+    FPalmHotelDust Cloud;
+    UPROPERTY() TArray<TObjectPtr<UStaticMeshComponent>> Cards;
+    UPROPERTY() TObjectPtr<UStaticMeshComponent> CrackPart;
+    UPROPERTY() TObjectPtr<UStaticMeshComponent> BarPart;
+
+    TArray<PalmHN::FPiece> Pieces;
+    TArray<PalmHN::FBatch> Batches;
+    TMap<FString, int32> BatchNames;
+    TArray<PalmHN::FBody> Bodies;
+    TArray<PalmHN::FFallGroup> Falls;
+    TArray<PalmHN::FHit> Hits;
+    TArray<PalmHN::FCrumb> Small;
+    TArray<PalmHN::FCrack> Cracks;
+    TArray<PalmHN::FPuff> PuffsToCome;
+    TArray<FIntVector> GridCells;
+    TMap<FIntVector, TArray<int32>> Grid;
+    FTransform ToWorld = FTransform::Identity;
+    FRandomStream Rng;
+    bool bBuilt = false;
+    double Limit = 1., CrumbsWakeUntil = 0.;
+    int32 LookAt = 0, Splits = 0, MadeBodies = 0, PuffsMade = 0;
+};
