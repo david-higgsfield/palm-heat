@@ -1,0 +1,283 @@
+#include "PalmController.h"
+#include "GulfCharacter.h"
+#include "PalmMap.h"
+
+#include "PalmMapBeachMM.h"
+
+#include "PalmMotion.h"
+#include "PalmGroundFinish.h"
+#include "PalmVehicle.h"
+#include "PalmWeaponWheel.h"
+#include "Components/AudioComponent.h"
+#include "Components/DirectionalLightComponent.h"
+#include "Components/SkyLightComponent.h"
+#include "Components/InputComponent.h"
+#include "Engine/DirectionalLight.h"
+#include "Engine/SkyLight.h"
+#include "Engine/PointLight.h"
+#include "Components/PointLightComponent.h"
+#include "EngineUtils.h"
+#include "Kismet/GameplayStatics.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "Sound/SoundBase.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "Misc/ConfigCacheIni.h"
+#include "HAL/IConsoleManager.h"
+
+namespace
+{
+const float Crossings[] = {-192,-150,0,150,192};
+const TCHAR* CrossNames[] = {TEXT("SOUTH POINTE DRIVE"),TEXT("3RD STREET"),TEXT("PALM STREET"),TEXT("PIER AVENUE"),TEXT("INLET BOULEVARD")};
+}
+
+void APalmController::SetupInputComponent()
+{
+    Super::SetupInputComponent();
+    auto Bind = [this](const FKey Key, void(APalmController::*Method)())
+    {
+        auto& Binding = InputComponent->BindKey(Key, IE_Pressed, this, Method);
+        Binding.bExecuteWhenPaused = true;
+        Binding.bConsumeInput = false;
+    };
+    Bind(EKeys::Enter, &APalmController::StartPlay);
+    Bind(EKeys::Escape, &APalmController::TogglePause);
+    Bind(EKeys::P, &APalmController::TogglePause);
+    Bind(EKeys::M, &APalmController::ToggleMap);
+    Bind(EKeys::L, &APalmController::NextLight);
+    Bind(EKeys::F5, &APalmController::NextLight);
+    Bind(EKeys::F1, &APalmController::ToggleOverlay);
+    Bind(EKeys::Home, &APalmController::CenterView);
+    Bind(EKeys::K, &APalmController::NextMotionPlan);
+    Bind(EKeys::H, &APalmController::ToggleMotionLeads);
+    Bind(EKeys::B, &APalmController::ToggleBoardWalk);
+
+    FInputKeyBinding Ground(FInputChord(EKeys::O), IE_Pressed);
+    Ground.bExecuteWhenPaused = true;
+    Ground.bConsumeInput = false;
+    Ground.KeyDelegate.GetDelegateForManualSet().BindWeakLambda(this, [this]() { FPalmGroundFinish::KeyPressed(this); });
+    InputComponent->KeyBindings.Emplace(MoveTemp(Ground));
+    Bind(EKeys::Up, &APalmController::MenuUp);
+    Bind(EKeys::Down, &APalmController::MenuDown);
+    Bind(EKeys::Left, &APalmController::MenuLeft);
+    Bind(EKeys::Right, &APalmController::MenuRight);
+}
+
+void APalmController::BeginPlay()
+{
+    Super::BeginPlay();
+    if (!IsLocalController()) return;
+    Ambience=NewObject<UAudioComponent>(this);
+    Ambience->bAutoActivate=false;
+    Ambience->bAllowSpatialization=false;
+    Ambience->RegisterComponent();
+    GConfig->GetInt(TEXT("PalmHeat.Audio"), TEXT("AmbiencePercent"), AmbiencePercent, GGameUserSettingsIni);
+    AmbiencePercent=FMath::Clamp(AmbiencePercent,0,100);
+    ApplyLight();
+    FPalmWeaponWheel::Enabled();
+    const bool bStartInWorld = FParse::Param(FCommandLine::Get(),TEXT("PalmPlay"));
+    SetScreen(bStartInWorld ? EPalmScreen::Playing : EPalmScreen::Title);
+}
+
+AGulfCharacter* APalmController::GetHero() const
+{
+    if (auto* Hero=Cast<AGulfCharacter>(GetPawn())) return Hero;
+    if (auto* Car=Cast<APalmVehicle>(GetPawn())) return Cast<AGulfCharacter>(Car->GetDriverCharacter());
+    return nullptr;
+}
+void APalmController::SetScreen(EPalmScreen Next)
+{
+
+    if (Next==EPalmScreen::Map && !PalmMap::Of(GetWorld()).bIslandMaps && !PalmMapBeachMM::On(this)) return;
+
+    if (Next!=EPalmScreen::Playing) if (AGulfCharacter* Hero=GetHero()) Hero->CloseWeaponWheel(TEXT("screen"));
+    Screen=Next;
+    MenuRow=0;
+    const bool Freeze=Next!=EPalmScreen::Playing || UPalmMapStage::NightHoldsPause(this);
+    if (Freeze != IsPaused()) SetPause(Freeze);
+    bShowMouseCursor=false;
+    if (Freeze && Ambience) Ambience->Stop();
+    SetInputMode(FInputModeGameOnly());
+}
+void APalmController::StartPlay()
+{
+    if(Screen==EPalmScreen::Pause) {
+        const EPalmScreen Pages[]={EPalmScreen::Playing,EPalmScreen::Controls,EPalmScreen::Settings};
+        SetScreen(Pages[MenuRow]);
+    } else if(Screen==EPalmScreen::Controls || Screen==EPalmScreen::Settings) SetScreen(EPalmScreen::Pause);
+    else if(Screen!=EPalmScreen::Playing) SetScreen(EPalmScreen::Playing);
+}
+void APalmController::TogglePause()
+{
+    const bool OpenMenu=Screen==EPalmScreen::Playing || Screen==EPalmScreen::Controls || Screen==EPalmScreen::Settings;
+    SetScreen(OpenMenu?EPalmScreen::Pause:EPalmScreen::Playing);
+}
+void APalmController::MenuUp()
+{
+    if (Screen==EPalmScreen::Pause) MenuRow=(MenuRow+2)%3;
+    else if (Screen==EPalmScreen::Settings) MenuRow=1-MenuRow;
+}
+void APalmController::MenuDown()
+{
+    if (Screen==EPalmScreen::Pause) MenuRow=(MenuRow+1)%3;
+    else if (Screen==EPalmScreen::Settings) MenuRow=1-MenuRow;
+}
+void APalmController::MenuLeft() { AdjustSetting(-1); }
+void APalmController::MenuRight() { AdjustSetting(1); }
+void APalmController::ToggleOverlay() { if(Screen==EPalmScreen::Playing) bOverlay=!bOverlay; }
+
+void APalmController::NextMotionPlan()
+{
+    if (Screen!=EPalmScreen::Playing) return;
+    const FString Label=UPalmMotionLibrary::CyclePlan();
+    AGulfCharacter* Hero=GetHero();
+    if (Hero && !Label.IsEmpty()) Hero->Feedback(Label,4.f);
+}
+
+void APalmController::ToggleMotionLeads()
+{
+    if (Screen!=EPalmScreen::Playing) return;
+    AGulfCharacter* Hero=Cast<AGulfCharacter>(GetPawn());
+
+    if (!Hero || !Hero->InputEnabled()) return;
+    Hero->Feedback(UPalmMotionLibrary::ToggleLeads(),4.f);
+}
+
+void APalmController::ToggleBoardWalk()
+{
+    if (Screen!=EPalmScreen::Playing) return;
+    AGulfCharacter* Hero=Cast<AGulfCharacter>(GetPawn());
+    if (!Hero || !Hero->InputEnabled() || Hero->IsBoardWalking()) return;
+    IConsoleVariable* Switch=IConsoleManager::Get().FindConsoleVariable(TEXT("palm.BoardWalk"));
+    if (!Switch) return;
+
+    Switch->Set(APalmVehicle::IsBoardWalkEnabled() ? 0 : 1, ECVF_SetByConsole);
+    Hero->Feedback(APalmVehicle::IsBoardWalkEnabled() ? TEXT("Boarding: walks to the door") : TEXT("Boarding: classic"),4.f);
+}
+void APalmController::CenterView()
+{
+    if (GetPawn() && Screen==EPalmScreen::Playing)
+        SetControlRotation(FRotator(-8.f,GetPawn()->GetActorRotation().Yaw,0.f));
+}
+void APalmController::AdjustSetting(int32 Direction)
+{
+    if (Screen!=EPalmScreen::Settings) return;
+    if (MenuRow==1) {
+        if (PalmMap::Of(GetWorld()).NightLevel) { UPalmMapStage::ToggleNight(this); return; }
+        LightPhase=(LightPhase+3+Direction)%3;
+        ApplyLight();
+        return;
+    }
+    AmbiencePercent=FMath::Clamp(AmbiencePercent+Direction*10,0,100);
+    GConfig->SetInt(TEXT("PalmHeat.Audio"),TEXT("AmbiencePercent"),AmbiencePercent,GGameUserSettingsIni);
+    GConfig->Flush(false,GGameUserSettingsIni);
+}
+void APalmController::ToggleMap() { if (Screen==EPalmScreen::Map || Screen==EPalmScreen::Playing) SetScreen(Screen==EPalmScreen::Map?EPalmScreen::Playing:EPalmScreen::Map); }
+void APalmController::NextLight()
+{
+
+    if (Screen==EPalmScreen::Playing && PalmMap::Of(GetWorld()).NightLevel) { UPalmMapStage::ToggleNight(this); return; }
+
+    if (Screen==EPalmScreen::Playing) { LightPhase=(LightPhase+1)%3; ApplyLight(); }
+}
+void APalmController::ApplyLight()
+{
+    SceneLighting.Select(GetWorld(), LightPhase);
+}
+
+float APalmController::Coast(float N)
+{
+    float W = 130 + 6.5f*FMath::Sin((N+40)/61) + 2.2f*FMath::Sin((N-15)/23) + .9f*FMath::Sin(N/9.5f+.7f) +
+        7*FMath::Exp(-FMath::Square(N-150.f)/(2*34*34));
+    const float T=FMath::Clamp(1-(240-FMath::Abs(N))/38.f,0.f,1.f);
+    return W-38*(1-FMath::Sqrt(1-T*T));
+}
+FString APalmController::District() const
+{
+
+    if(GetPawn() && PalmMapBeachMM::On(this)) return PalmMapBeachMM::SoundDistrict(GetPawn()->GetActorLocation());
+
+    if(!GetPawn() || !PalmMap::Of(GetWorld()).bIslandMaps) return {};
+    const FVector Pos=GetPawn()->GetActorLocation()/100;
+    const float E=Pos.Y,N=Pos.X;
+    if((E>45 && FMath::Abs(N-150)<7) || (E>=205 && E<=250 && N>=128 && N<=172)) return TEXT("SUNSET PIER");
+    if(E < -176.5) return N>190 && E > -242 ? TEXT("MARINA") : TEXT("BISCAYNE BAY");
+    if(E>Coast(N)-2 || FMath::Abs(N)>242) return TEXT("ATLANTIC OCEAN");
+    if(N < -199) return TEXT("SOUTH POINTE PARK");
+    if(N > 199) return TEXT("MARINA");
+    if(E>45) return TEXT("SOUTH BEACH");
+    if(E>9) return TEXT("PALM PARK");
+    if(E>-47) return TEXT("OCEAN DRIVE");
+    if(E>-52) return TEXT("BACK ALLEY");
+    if(E>-150) return TEXT("COLLINS AVENUE");
+    return TEXT("BAYSIDE");
+}
+FString APalmController::Street() const
+{
+    if(!GetPawn()) return {};
+
+    if(PalmMapBeachMM::On(this)) return PalmMapBeachMM::Street(GetPawn()->GetActorLocation());
+
+    const FVector P=GetPawn()->GetActorLocation()/100;
+    if(P.Y<10 && P.Y>-176) for(int32 I=0; I<5;++I) if(FMath::Abs(P.X-Crossings[I])<9) return CrossNames[I];
+    if(FMath::Abs(P.X)<200){
+        if(FMath::Abs(P.Y)<11) return TEXT("OCEAN DRIVE");
+        if(FMath::Abs(P.Y+101)<11) return TEXT("COLLINS AVENUE");
+        if(FMath::Abs(P.Y+160)<11) return TEXT("BAY ROAD");
+    }
+    return {};
+}
+
+USoundBase* APalmController::Sound(FName Name)
+{
+    if(Name.IsNone()) return nullptr;
+    if(auto* Item=Sounds.Find(Name)) return *Item;
+    FString Id=Name.ToString();
+    USoundBase* Asset=LoadObject<USoundBase>(nullptr,*(TEXT("/Game/PalmHeat/Audio/")+Id+TEXT(".")+Id));
+    Sounds.Add(Name,Asset);
+    return Asset;
+}
+void APalmController::SetLoop(UAudioComponent* Channel,FName& Previous,FName Desired,float Volume)
+{
+    if(!Channel) return;
+    if(Previous!=Desired) { Channel->Stop(); Channel->SetSound(Sound(Desired)); Previous=Desired; }
+    Channel->SetVolumeMultiplier(Volume*AmbiencePercent*0.01f);
+    if(!Desired.IsNone() && Channel->Sound && !Channel->IsPlaying()) Channel->Play();
+}
+void APalmController::PlayerTick(float DeltaTime)
+{
+    Super::PlayerTick(DeltaTime);
+
+    if (AGulfCharacter* Hero=GetHero()) Hero->TickWeaponWheel(); else FPalmWeaponWheel::Guard(GetWorld(), false);
+    SceneLighting.Tick(GetWorld(), DeltaTime);
+    if(Screen!=EPalmScreen::Playing || !GetPawn()) return;
+    AudioClock+=DeltaTime;
+    if(AudioClock>=0.16f){UpdateAudio(AudioClock);AudioClock=0;}
+}
+
+void APalmController::Tick(float DeltaSeconds)
+{
+    Super::Tick(DeltaSeconds);
+    if (!IsPaused()) return;
+    if (AGulfCharacter* Hero=GetHero()) Hero->TickWeaponWheel(); else FPalmWeaponWheel::Guard(GetWorld(), false);
+}
+void APalmController::UpdateAudio(float Seconds)
+{
+    const FString Zone=District();
+
+    const FName Ambient = Zone.IsEmpty() ? FName(NAME_None) : Zone==TEXT("SOUTH BEACH") || Zone==TEXT("ATLANTIC OCEAN") ? TEXT("amb_ocean_waves") :
+        Zone==TEXT("SUNSET PIER") ? TEXT("amb_pier_fair") : Zone==TEXT("MARINA") || Zone==TEXT("BISCAYNE BAY") ? TEXT("amb_marina") :
+        Zone==TEXT("PALM PARK") || Zone==TEXT("SOUTH POINTE PARK") ? TEXT("amb_park") :
+        Zone==TEXT("BACK ALLEY") ? TEXT("amb_alley_hum") : TEXT("amb_city_traffic");
+    APalmVehicle* Vehicle=Cast<APalmVehicle>(GetPawn());
+    SetLoop(Ambience,AmbientName,Ambient,Vehicle ? .18f : .37f);
+    if(auto* Hero=Cast<AGulfCharacter>(GetPawn()); Hero && Hero->GetCharacterMovement()->IsMovingOnGround()){
+        const float Speed=Hero->GetVelocity().Size2D(); WalkClock+=Speed*Seconds;
+        if(Speed>35 && WalkClock>155) {
+            WalkClock=0; Step=(Step+1)%4;
+            const FString Prefix=Zone==TEXT("SOUTH BEACH")?TEXT("footstep_sand"):TEXT("footstep_concrete");
+            const FName Clip(*(Step==0?Prefix:Prefix+FString::Printf(TEXT("_%d"),Step+1)));
+            if(USoundBase* Foot=Sound(Clip)) UGameplayStatics::PlaySoundAtLocation(this,Foot,Hero->GetActorLocation(),.28f);
+        }
+    }
+}

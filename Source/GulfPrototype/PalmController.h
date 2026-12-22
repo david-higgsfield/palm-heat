@@ -1,0 +1,63 @@
+#pragma once
+
+#include "GameFramework/PlayerController.h"
+#include "PalmSceneLighting.h"
+#include "PalmController.generated.h"
+
+class AGulfCharacter;
+class APalmVehicle;
+class UAudioComponent;
+class USoundBase;
+
+enum class EPalmScreen : uint8 { Title, Playing, Pause, Controls, Settings, Map };
+
+UCLASS()
+class GULFPROTOTYPE_API APalmController : public APlayerController
+{
+    GENERATED_BODY()
+public:
+    virtual void BeginPlay() override;
+    virtual void SetupInputComponent() override;
+    virtual void PlayerTick(float DeltaTime) override;
+    virtual void Tick(float DeltaSeconds) override;
+    EPalmScreen GetScreen() const { return Screen; }
+    AGulfCharacter* GetHero() const;
+    FString District() const;
+    FString Street() const;
+    int32 GetLightPhase() const { return LightPhase; }
+    int32 GetMenuRow() const { return MenuRow; }
+    int32 GetAmbiencePercent() const { return AmbiencePercent; }
+    bool ShowsOverlay() const { return bOverlay; }
+    static float Coast(float North);
+private:
+    EPalmScreen Screen = EPalmScreen::Title;
+    UPROPERTY() TObjectPtr<UAudioComponent> Ambience;
+    UPROPERTY() TMap<FName,TObjectPtr<USoundBase>> Sounds;
+    FName AmbientName;
+    int32 LightPhase = 1;
+    FPalmSceneLighting SceneLighting;
+    int32 MenuRow = 0;
+    int32 AmbiencePercent = 100;
+    bool bOverlay = true;
+    float AudioClock = 0.f, WalkClock = 0.f;
+    int32 Step = 0;
+    void StartPlay();
+    void MenuUp();
+    void MenuDown();
+    void MenuLeft();
+    void MenuRight();
+    void AdjustSetting(int32 Direction);
+    void ToggleOverlay();
+    void NextMotionPlan();
+    void ToggleMotionLeads();
+    void ToggleBoardWalk();
+    void CenterView();
+    void TogglePause();
+    void ToggleMap();
+    void NextLight();
+    void ApplyLight();
+    void SetScreen(EPalmScreen Next);
+    USoundBase* Sound(FName Name);
+    void UpdateAudio(float Seconds);
+    void SetLoop(UAudioComponent* Channel, FName& Previous, FName Desired, float Volume);
+};
