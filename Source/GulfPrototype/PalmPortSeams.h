@@ -1,0 +1,48 @@
+#pragma once
+#include "CoreMinimal.h"
+
+class APalmVehicle;
+class APalmPed;
+class AGulfCharacter;
+class AController;
+class AActor;
+class UInputComponent;
+struct FDamageEvent;
+struct FMinimalViewInfo;
+struct FPalmMotionDriver;
+
+struct FPalmHeliState; struct FPalmDriveCamState; struct FPalmTrafficCar; struct FPalmFightState; struct FPalmCrowdState;
+
+struct FPalmHeliPort
+{
+    static bool Drive(APalmVehicle& V, float Dt);
+    static bool Animate(APalmVehicle& V, float Dt);
+    static bool OnEnter(APalmVehicle& V);
+    static void ExitMode(APalmVehicle& V, bool& bAerial, FVector& ExitVelocity);
+    static void OnExit(APalmVehicle& V, bool bAerial);
+    static void BindInput(APalmVehicle& V, UInputComponent* In);
+};
+struct FPalmDriveCamPort
+{
+    static bool Look(APalmVehicle& V, float YawInput, float PitchInput);
+    static bool Center(APalmVehicle& V);
+    static void Tick(APalmVehicle& V, float Dt);
+    static void OnExit(APalmVehicle& V);
+    static void BindInput(APalmVehicle& V, UInputComponent* In);
+};
+struct FPalmTrafficPort
+{
+    static bool Drive(APalmVehicle& V, float Dt);
+};
+struct FPalmFightPort
+{
+    static bool TakeDamage(APalmPed& P, float Damage, const FDamageEvent& Event, AController* Source, AActor* Causer, float& OutApplied);
+    static bool Tick(APalmPed& P, float Dt);
+    static bool Decide(APalmPed& P, float Step);
+    static bool Taunt(APalmPed& P, AGulfCharacter* Hero);
+};
+struct FPalmCrowdPort
+{
+    static bool NextStop(APalmPed& P);
+    static void Detail(APalmPed& P, float DistanceCm);
+};
