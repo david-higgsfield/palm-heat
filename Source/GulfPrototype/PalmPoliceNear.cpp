@@ -1,0 +1,1805 @@
+#include "PalmPoliceNear.h"
+#include "PalmHotelLobby.h"
+#include "PalmVehicle.h"
+#include "GulfCharacter.h"
+#include "PalmController.h"
+#include "PalmPed.h"
+#include "Camera/PlayerCameraManager.h"
+#include "Components/BoxComponent.h"
+#include "Components/CapsuleComponent.h"
+#include "Components/PointLightComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/OverlapResult.h"
+#include "Engine/World.h"
+#include "EngineUtils.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/PlayerController.h"
+#include "HAL/IConsoleManager.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Materials/MaterialInterface.h"
+#include "Misc/CommandLine.h"
+#include "Misc/ConfigCacheIni.h"
+#include "Misc/DelayedAutoRegister.h"
+#include "Misc/Parse.h"
+#include "Misc/Paths.h"
+#include "UnrealClient.h"
+
+#include "PalmMap.h"
+#include "PalmMapBeach_Lanes.inl"
+
+namespace
+{
+int32 GPalmPoliceNear = 1;
+bool GPalmPoliceNearRead = false;
+FAutoConsoleVariableRef CVarPalmPoliceNear(TEXT("palm.PoliceNear"), GPalmPoliceNear,
+    TEXT("POLICE-NEAR: 1 = after a shot one patrol car is put on a lane 70 to 90 m from him where his camera does not look, its bar flashes while it answers, and it follows a car he drives at up to 95 km/h, 12 to 25 m behind; 0 = as before."));
+
+float GPalmPoliceNearLamp = 1.f, GPalmPoliceNearLight = 1.f, GPalmPoliceNearBar = 1.f, GPalmPoliceNearHead = 1.f;
+int32 GPalmPoliceNearBarTest = 0;
+FAutoConsoleVariableRef CVarPalmPoliceNearLamp(TEXT("palm.PoliceNear.LampGain"), GPalmPoliceNearLamp, TEXT("POLICE-NEAR: times the ini's glow of the two cards at the bar."));
+FAutoConsoleVariableRef CVarPalmPoliceNearLight(TEXT("palm.PoliceNear.LightGain"), GPalmPoliceNearLight, TEXT("POLICE-NEAR: times the ini's candelas of the bar's two point lights."));
+FAutoConsoleVariableRef CVarPalmPoliceNearBar(TEXT("palm.PoliceNear.BarGain"), GPalmPoliceNearBar, TEXT("POLICE-NEAR: times the ini's value of the bar material's own scalar On."));
+FAutoConsoleVariableRef CVarPalmPoliceNearHead(TEXT("palm.PoliceNear.HeadGain"), GPalmPoliceNearHead, TEXT("POLICE-NEAR: times the ini's value of the body lamps' own scalar Lights."));
+FAutoConsoleVariableRef CVarPalmPoliceNearBarTest(TEXT("palm.PoliceNear.BarTest"), GPalmPoliceNearBarTest, TEXT("POLICE-NEAR, for a look only: 1 lights the bar of every Police Cruiser whether it answers a call or not."));
+
+int32 GPalmPoliceSwat = 0;
+FAutoConsoleVariableRef CVarPalmPoliceSwat(TEXT("palm.PoliceSwat"), GPalmPoliceSwat,
+    TEXT("POLICE-SWAT (needs palm.PoliceNear 1): 1 = when his wanted level rises to 2 or more the parked Police SWAT Truck is put on a lane where his camera does not look, as the patrol car is, and chases him beside the patrol car; 0 = as before (default). Start switch -PalmPoliceSwat=1."));
+float GPalmPoliceSwatTop = 3000.f, GPalmPoliceSwatMotor = 700.f, GPalmPoliceSwatHoldMin = 1200.f, GPalmPoliceSwatHoldMax = 2200.f, GPalmPoliceSwatStand = 1500.f, GPalmPoliceSwatSide = 600.f;
+FAutoConsoleVariableRef CVarPalmPoliceSwatTop(TEXT("palm.PoliceSwat.Top"), GPalmPoliceSwatTop, TEXT("POLICE-SWAT: the truck's top pace on the call, cm/s (the table's heavy class has 1900). Read when it joins."));
+FAutoConsoleVariableRef CVarPalmPoliceSwatMotor(TEXT("palm.PoliceSwat.Motor"), GPalmPoliceSwatMotor, TEXT("POLICE-SWAT: the truck's motor on the call, cm/s2 (the table's heavy class has 255). Read when it joins."));
+FAutoConsoleVariableRef CVarPalmPoliceSwatHoldMin(TEXT("palm.PoliceSwat.HoldMin"), GPalmPoliceSwatHoldMin, TEXT("POLICE-SWAT: the near end of the truck's hold behind a car he drives, cm."));
+FAutoConsoleVariableRef CVarPalmPoliceSwatHoldMax(TEXT("palm.PoliceSwat.HoldMax"), GPalmPoliceSwatHoldMax, TEXT("POLICE-SWAT: the far end of the truck's hold behind a car he drives, cm (it settles in the middle)."));
+FAutoConsoleVariableRef CVarPalmPoliceSwatStand(TEXT("palm.PoliceSwat.Stand"), GPalmPoliceSwatStand, TEXT("POLICE-SWAT: how far from him the truck stops while he is on foot, cm."));
+FAutoConsoleVariableRef CVarPalmPoliceSwatSide(TEXT("palm.PoliceSwat.Side"), GPalmPoliceSwatSide, TEXT("POLICE-SWAT: the sideways acceleration the truck allows itself in a turn, cm/s2 (its pace in a turn follows from it and the wheel's angle)."));
+TWeakObjectPtr<APalmVehicle> GPalmPoliceSwatUnit;
+TWeakObjectPtr<const APalmVehicle> GPalmPoliceSwatWaitsFor;
+TWeakObjectPtr<const AActor> GPalmPoliceSwatPasses;
+float GPalmPoliceSwatTopWas = 0.f, GPalmPoliceSwatMotorWas = 0.f, GPalmPoliceSwatBaseMotorWas = 0.f;
+bool GPalmPoliceSwatOtherSideOnly = false;
+int32 GPalmPoliceSwatDiag = 0;
+FAutoConsoleVariableRef CVarPalmPoliceSwatDiag(TEXT("palm.PoliceSwat.Diag"), GPalmPoliceSwatDiag, TEXT("POLICE-SWAT: 1 = a log line for what stands at a place the truck could not be put (start switch -PalmPoliceSwatDiag=1). It changes nothing."));
+
+int32 GPalmPoliceSwatFrom = 0;
+FAutoConsoleVariableRef CVarPalmPoliceSwatFrom(TEXT("palm.PoliceSwat.From"), GPalmPoliceSwatFrom,
+    TEXT("POLICE-SWAT: the side of him the truck is put on. 0 = as before: any lane 70 to 90 m off, the other side than the patrol car first (default). 1 = only up his own avenue (+X of him: on Ocean Drive NORTH of him, heading south), -1 = only down it. With 1 or -1 it waits up to 10 s for a free place on that side, never takes one on the other, and the patrol car is put on the same side BEHIND the truck. Start switch -PalmPoliceSwatFrom=1."));
+struct FPalmSwatCrumb { FVector At; float Pace; };
+TArray<FPalmSwatCrumb> GPalmSwatTrail;
+TWeakObjectPtr<const APalmVehicle> GPalmSwatTrailOf;
+int32 GPalmSwatTrailAt[2] = {0, 0};
+float GPalmSwatTruckPath = 0.f, GPalmSwatTruckBend = -1.f;
+uint64 GPalmSwatTruckTrailFrame = 0;
+
+float GPalmPoliceSwatBrake = 0.f, GPalmPoliceSwatBrakeWas = 0.f;
+int32 GPalmPoliceSwatRoom = 0;
+
+struct FPalmPoliceNearSet
+{
+
+    float PutMin = 7000.f, PutMax = 9000.f, NearRoad = 9000.f, Roll = 1100.f, ClearCars = 1600.f, FreeAhead = 2500.f, ViewMargin = 10.f, TrySeconds = 0.f;
+
+    float Top = 2639.f, HoldMin = 1200.f, HoldMax = 2500.f, HoldGain = .9f, CornerBrake = 650.f, PivotRate = 110.f;
+
+    float FlashHz = 2.f, LampSize = 95.f, LampFar = 2000.f, LampGrow = 2.3f, LightRadius = 1500.f;
+    float Lamp[3] = {36000.f, 1600.f, 180.f}, Light[3] = {640000.f, 8000.f, 190.f}, Bar[3] = {3200.f, 160.f, 24.f}, Head[3] = {3200.f, 160.f, 24.f};
+    int32 RedLeft = 1;
+} GSet;
+
+constexpr double Avenues[] = {-16000., -10100., 0.};
+constexpr double Streets[] = {-19200., -15000., 0., 15000., 19200.};
+constexpr double LaneOff = 163.;
+
+double RoadDistance(const FVector& Car, const FVector& Him)
+{
+    for (double Y : Avenues) { if (FMath::Abs(Car.Y - Y) < 600. && FMath::Abs(Him.Y - Y) < 1200.) return FVector::Dist2D(Car, Him); }
+    for (double X : Streets) { if (FMath::Abs(Car.X - X) < 600. && FMath::Abs(Him.X - X) < 1200.) return FVector::Dist2D(Car, Him); }
+    return FMath::Abs(Car.X - Him.X) + FMath::Abs(Car.Y - Him.Y);
+}
+
+namespace ClipPolice
+{
+int32 GAsked = -1;
+bool GLive = false;
+float GGlow = .5f, GLight = .2f, GHead = .5f;
+bool Asked()
+{
+    if (GAsked < 0) { int32 V = 0; FParse::Value(FCommandLine::Get(), TEXT("-PalmClipPolice="), V); GAsked = V == 1 ? 1 : 0; }
+    return GAsked == 1;
+}
+bool On(const UWorld* World) { return Asked() && World && PalmMap::Of(World).bLanes; }
+
+struct FLaneCm { FVector2D A, B, Dir; double Len; };
+FLaneCm Lane(int32 I)
+{
+    const PalmMapBeach::FLane& L = PalmMapBeach::Lanes[I];
+    FLaneCm R;
+    R.A = FVector2D(double(L.az) * 100., double(L.ax) * 100.); R.B = FVector2D(double(L.bz) * 100., double(L.bx) * 100.);
+    R.Len = (R.B - R.A).Size(); R.Dir = (R.B - R.A) / FMath::Max(R.Len, 1.);
+    return R;
+}
+
+int32 NearestLane(const FVector& P, double Wide, double Slack, const FVector2D* Heading, double& OutAlong, double& OutSide)
+{
+    int32 Best = -1;
+    double BestOff = Wide;
+    for (int32 I = 0; I < PalmMapBeach::LaneCount; ++I)
+    {
+        const FLaneCm L = Lane(I);
+        const FVector2D To(P.X - L.A.X, P.Y - L.A.Y);
+        const double Along = FVector2D::DotProduct(To, L.Dir);
+        if (Along < -Slack || Along > L.Len + Slack) continue;
+        if (Heading && FVector2D::DotProduct(*Heading, L.Dir) < .5) continue;
+        const double Side = To.X * -L.Dir.Y + To.Y * L.Dir.X;
+
+        const double Beyond = Along < 0. ? -Along : (Along > L.Len ? Along - L.Len : 0.);
+        const double Off = FMath::Abs(Side) + Beyond * .25;
+        if (Off < BestOff) { BestOff = Off; Best = I; OutAlong = Along; OutSide = Side; }
+    }
+    return Best;
+}
+FVector LanePoint(int32 I, double Along, double Side, double Z)
+{
+    const FLaneCm L = Lane(I);
+    const FVector2D P = L.A + L.Dir * Along + FVector2D(-L.Dir.Y, L.Dir.X) * Side;
+    return FVector(P.X, P.Y, Z);
+}
+
+FVector OnCarriageway(FVector P)
+{
+    double Along = 0., Side = 0.;
+    const int32 I = NearestLane(P, 3000., 0., nullptr, Along, Side);
+    if (I < 0 || Side <= -40.) return P;
+    const FLaneCm L = Lane(I);
+    const FVector2D Right(-L.Dir.Y, L.Dir.X);
+    P.X += Right.X * (-40. - Side); P.Y += Right.Y * (-40. - Side);
+    return P;
+}
+}
+
+namespace Law
+{
+bool GOtherLane = false;
+bool GTruckDue = false;
+TWeakObjectPtr<APalmVehicle> GCar;
+TWeakObjectPtr<APalmVehicle> GLeft[2];
+const FVector Homes[2] = {FVector(-5138.5, -5466., -17.6), FVector(-6513.5, -5472., -17.6)};
+
+bool On()
+{
+    static const bool bAsked = []
+    {
+        int32 Asked = -1, Hud = 0;
+        if (FParse::Value(FCommandLine::Get(), TEXT("-PalmLaw="), Asked)) return Asked != 0;
+        FParse::Value(FCommandLine::Get(), TEXT("-PalmClipHud="), Hud);
+        return Hud == 0;
+    }();
+    return bAsked && ClipPolice::GLive;
+}
+
+bool Round(int32 First, TArray<int32>& Out)
+{
+    int32 From[PalmMapBeach::LaneCount];
+    for (int32& F : From) F = -1;
+    TArray<int32> Queue;
+    Queue.Add(First);
+    for (int32 Q = 0; Q < Queue.Num(); ++Q)
+    {
+        const int32 I = Queue[Q];
+        const FVector2D D = ClipPolice::Lane(I).Dir;
+        TArray<int32> Next(PalmMapBeach::Lanes[I].next, PalmMapBeach::Lanes[I].nextCount);
+        Next.StableSort([D](const int32& A, const int32& B) { return FVector2D::CrossProduct(D, ClipPolice::Lane(A).Dir) > FVector2D::CrossProduct(D, ClipPolice::Lane(B).Dir); });
+        for (const int32 N : Next)
+        {
+            if (N == First)
+            {
+                for (int32 K = I; ; K = From[K]) { Out.Insert(K, 0); if (K == First) break; }
+                return true;
+            }
+            if (PalmMapBeach::Lanes[N].exit || From[N] >= 0) continue;
+            From[N] = I; Queue.Add(N);
+        }
+    }
+    return false;
+}
+}
+
+FVector SwatOnCarriageway(FVector P)
+{
+    if (UPalmHotelLobby::Around(P)) return P;
+    if (ClipPolice::GLive) return ClipPolice::OnCarriageway(P);
+    double OffAvenue = 1.e9, OffStreet = 1.e9, AvenueY = 0., StreetX = 0.;
+    for (double Y : Avenues) { if (FMath::Abs(P.Y - Y) < OffAvenue) { OffAvenue = FMath::Abs(P.Y - Y); AvenueY = Y; } }
+    for (double X : Streets) { if (FMath::Abs(P.X - X) < OffStreet) { OffStreet = FMath::Abs(P.X - X); StreetX = X; } }
+
+    const double Keep = double(LaneOff) - 40.;
+    if (OffAvenue < 700. && OffStreet >= 900.) P.Y = FMath::Clamp(P.Y, AvenueY - Keep, AvenueY + Keep);
+    else if (OffStreet < 700. && OffAvenue >= 900.) P.X = FMath::Clamp(P.X, StreetX - Keep, StreetX + Keep);
+    return P;
+}
+
+bool SwatOnTrail(const FVector& Here, const APalmVehicle& His, int32& At, float Look, FVector& OutNext, float& OutPath, float& OutBendPace, float Pace)
+{
+    const int32 N = GPalmSwatTrail.Num();
+    if (GPalmSwatTrailOf.Get() != &His || N < 3) return false;
+    At = FMath::Clamp(At, 0, N - 1);
+    while (At + 1 < N && FVector::DistSquared2D(GPalmSwatTrail[At + 1].At, Here) <= FVector::DistSquared2D(GPalmSwatTrail[At].At, Here)) ++At;
+    float Path = float(FVector::Dist2D(GPalmSwatTrail[At].At, Here));
+    OutNext = GPalmSwatTrail[At].At;
+    bool bHave = Path >= Look;
+    for (int32 I = At; I + 1 < N; ++I)
+    {
+        Path += float(FVector::Dist2D(GPalmSwatTrail[I + 1].At, GPalmSwatTrail[I].At));
+        if (!bHave) { OutNext = GPalmSwatTrail[I + 1].At; bHave = Path >= Look; }
+    }
+    const FVector HisAt = His.GetActorLocation();
+    Path += float(FVector::Dist2D(HisAt, GPalmSwatTrail[N - 1].At));
+    if (!bHave) OutNext = HisAt;
+    OutPath = Path;
+    OutBendPace = -1.f;
+    const int32 To = FMath::Min(N - 1, At + FMath::Clamp(FMath::RoundToInt32(Pace * .011f), 9, 24));
+    if (To > At + 4)
+    {
+        const FVector D0 = (GPalmSwatTrail[At + 2].At - GPalmSwatTrail[At].At).GetSafeNormal2D();
+        float Slowest = 1.e9f;
+        bool bBend = false;
+        for (int32 I = At + 2; I + 2 <= To; ++I)
+        {
+            const FVector D = (GPalmSwatTrail[I + 2].At - GPalmSwatTrail[I].At).GetSafeNormal2D();
+            if (FVector::DotProduct(D, D0) < (ClipPolice::GLive ? .77 : .94)) bBend = true;
+            Slowest = FMath::Min(Slowest, GPalmSwatTrail[I].Pace);
+        }
+        if (bBend) OutBendPace = Slowest;
+    }
+    return true;
+}
+
+FDelayedAutoRegisterHelper GPalmPoliceNearStart(EDelayedRegisterRunPhase::EndOfEngineInit, [] { FPalmPoliceNear::Value(); });
+}
+
+struct FPalmPoliceNear::FView
+{
+    FVector Loc = FVector::ZeroVector, Fwd = FVector::ForwardVector, Right = FVector::RightVector, Up = FVector::UpVector;
+    double TanH = 1., TanV = .5625;
+    float Fov = 90.f, Yaw = 0.f;
+    bool bOk = false;
+
+    static FView Of(const APlayerController& PC)
+    {
+        FView V;
+        const APlayerCameraManager* Cam = PC.PlayerCameraManager;
+        if (!Cam) return V;
+        V.Loc = Cam->GetCameraLocation();
+        const FRotator Rot = Cam->GetCameraRotation();
+        const FRotationMatrix M(Rot);
+        V.Fwd = M.GetUnitAxis(EAxis::X); V.Right = M.GetUnitAxis(EAxis::Y); V.Up = M.GetUnitAxis(EAxis::Z);
+        V.Fov = Cam->GetFOVAngle(); V.Yaw = float(Rot.Yaw);
+        double Aspect = 16. / 9.;
+        if (GEngine && GEngine->GameViewport && GEngine->GameViewport->Viewport)
+        {
+            const FIntPoint Size = GEngine->GameViewport->Viewport->GetSizeXY();
+            if (Size.X > 0 && Size.Y > 0) Aspect = double(Size.X) / double(Size.Y);
+        }
+        const double Half = FMath::DegreesToRadians(FMath::Clamp(double(V.Fov) * .5, 5., 80.));
+        const double Margin = FMath::DegreesToRadians(double(GSet.ViewMargin));
+        V.TanH = FMath::Tan(FMath::Min(Half + Margin, 1.5));
+        V.TanV = FMath::Tan(FMath::Min(FMath::Atan(FMath::Tan(Half) / Aspect) + Margin, 1.5));
+        V.bOk = true;
+        return V;
+    }
+    bool InPicture(const FVector& P) const
+    {
+        const FVector To = P - Loc;
+        const double Ahead = FVector::DotProduct(To, Fwd);
+        if (Ahead <= 1.) return false;
+        return FMath::Abs(FVector::DotProduct(To, Right)) <= Ahead * TanH && FMath::Abs(FVector::DotProduct(To, Up)) <= Ahead * TanV;
+    }
+};
+
+struct FPalmPoliceNear::FBar
+{
+    TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> Siren, Head;
+    TArray<float> SirenWas, HeadWas;
+    TWeakObjectPtr<UStaticMeshComponent> Card[2];
+    TWeakObjectPtr<UMaterialInstanceDynamic> Glow[2];
+    TWeakObjectPtr<UPointLightComponent> Light[2];
+    float GlowOwn = 1.f;
+    bool bMade = false, bLit = false;
+    int32 Phase = -2;
+    FString What;
+};
+
+namespace
+{
+TMap<TWeakObjectPtr<APalmVehicle>, FPalmPoliceNear::FBar> GPalmPoliceNearBars;
+}
+
+int32 FPalmPoliceNear::Value()
+{
+    if (!GPalmPoliceNearRead)
+    {
+        GPalmPoliceNearRead = true;
+        FConfigFile Ini;
+        Ini.Read(FPaths::ProjectConfigDir() / TEXT("DefaultPalmPoliceNear.ini"));
+        const TCHAR* From = TEXT("code");
+        const TCHAR* S = TEXT("PalmPoliceNear");
+        int32 Wanted = 0;
+        if (Ini.GetInt(S, TEXT("PoliceNear"), Wanted)) { GPalmPoliceNear = Wanted; From = TEXT("config"); }
+        if (FParse::Value(FCommandLine::Get(), TEXT("-PalmPoliceNear="), Wanted)) { GPalmPoliceNear = Wanted; From = TEXT("command-line"); }
+        const auto Read = [&Ini, S](const TCHAR* Key, float& Out) { float X = 0.f; if (Ini.GetFloat(S, Key, X)) Out = X; };
+        Read(TEXT("PutMin"), GSet.PutMin); Read(TEXT("PutMax"), GSet.PutMax); Read(TEXT("NearRoad"), GSet.NearRoad); Read(TEXT("Roll"), GSet.Roll);
+        Read(TEXT("ClearCars"), GSet.ClearCars); Read(TEXT("FreeAhead"), GSet.FreeAhead); Read(TEXT("ViewMargin"), GSet.ViewMargin); Read(TEXT("TrySeconds"), GSet.TrySeconds);
+        Read(TEXT("Top"), GSet.Top); Read(TEXT("HoldMin"), GSet.HoldMin); Read(TEXT("HoldMax"), GSet.HoldMax); Read(TEXT("HoldGain"), GSet.HoldGain); Read(TEXT("CornerBrake"), GSet.CornerBrake); Read(TEXT("PivotRate"), GSet.PivotRate);
+        Read(TEXT("FlashHz"), GSet.FlashHz); Read(TEXT("LampSize"), GSet.LampSize); Read(TEXT("LampFar"), GSet.LampFar); Read(TEXT("LampGrow"), GSet.LampGrow); Read(TEXT("LightRadius"), GSet.LightRadius);
+        Read(TEXT("LampDay"), GSet.Lamp[0]); Read(TEXT("LampSunset"), GSet.Lamp[1]); Read(TEXT("LampNight"), GSet.Lamp[2]);
+        Read(TEXT("LightDay"), GSet.Light[0]); Read(TEXT("LightSunset"), GSet.Light[1]); Read(TEXT("LightNight"), GSet.Light[2]);
+        Read(TEXT("BarDay"), GSet.Bar[0]); Read(TEXT("BarSunset"), GSet.Bar[1]); Read(TEXT("BarNight"), GSet.Bar[2]);
+        Read(TEXT("HeadDay"), GSet.Head[0]); Read(TEXT("HeadSunset"), GSet.Head[1]); Read(TEXT("HeadNight"), GSet.Head[2]);
+        Ini.GetInt(S, TEXT("RedLeft"), GSet.RedLeft);
+        CVarPalmPoliceNear->Set(GPalmPoliceNear, ECVF_SetByCode);
+        FWorldDelegates::OnWorldPostActorTick.AddStatic(&FPalmPoliceNear::WorldTick);
+        UE_LOG(LogTemp, Display, TEXT("PALM_POLICENEAR start value=%d from=%s put %.0f-%.0f cm near_road %.0f roll %.0f top %.0f hold %.0f-%.0f gain %.2f flash_hz %.1f lamp %.0f/%.0f/%.0f light %.0f/%.0f/%.0f bar %.1f/%.1f/%.1f head %.1f/%.1f/%.1f red_left=%d try_s %.1f"),
+            GPalmPoliceNear, From, GSet.PutMin, GSet.PutMax, GSet.NearRoad, GSet.Roll, GSet.Top, GSet.HoldMin, GSet.HoldMax, GSet.HoldGain, GSet.FlashHz,
+            GSet.Lamp[0], GSet.Lamp[1], GSet.Lamp[2], GSet.Light[0], GSet.Light[1], GSet.Light[2], GSet.Bar[0], GSet.Bar[1], GSet.Bar[2],
+            GSet.Head[0], GSet.Head[1], GSet.Head[2], GSet.RedLeft, GSet.TrySeconds);
+
+        {
+            int32 SwatWanted = 0;
+            const TCHAR* SwatFrom = TEXT("code");
+            FParse::Value(FCommandLine::Get(), TEXT("-PalmPoliceSwatDiag="), GPalmPoliceSwatDiag);
+            FParse::Value(FCommandLine::Get(), TEXT("-PalmPoliceSwatFrom="), GPalmPoliceSwatFrom);
+            FParse::Value(FCommandLine::Get(), TEXT("-PalmPoliceSwatHoldMin="), GPalmPoliceSwatHoldMin);
+            FParse::Value(FCommandLine::Get(), TEXT("-PalmPoliceSwatHoldMax="), GPalmPoliceSwatHoldMax);
+            FParse::Value(FCommandLine::Get(), TEXT("-PalmPoliceSwatStand="), GPalmPoliceSwatStand);
+            FParse::Value(FCommandLine::Get(), TEXT("-PalmPoliceSwatTop="), GPalmPoliceSwatTop);
+            FParse::Value(FCommandLine::Get(), TEXT("-PalmPoliceSwatMotor="), GPalmPoliceSwatMotor);
+            FParse::Value(FCommandLine::Get(), TEXT("-PalmPoliceSwatBrake="), GPalmPoliceSwatBrake);
+            FParse::Value(FCommandLine::Get(), TEXT("-PalmPoliceSwatRoom="), GPalmPoliceSwatRoom);
+            if (FParse::Value(FCommandLine::Get(), TEXT("-PalmPoliceSwat="), SwatWanted)) { CVarPalmPoliceSwat->Set(SwatWanted, ECVF_SetByCode); SwatFrom = TEXT("command-line"); }
+
+            if (GPalmPoliceSwat != 0 || ClipPolice::Asked())
+
+            UE_LOG(LogTemp, Display, TEXT("PALM_POLICESWAT start value=%d from=%s top %.0f motor %.0f hold %.0f-%.0f stand %.0f side %.0f put_side %d brake %.0f room %d"), GPalmPoliceSwat, SwatFrom,
+                GPalmPoliceSwatTop, GPalmPoliceSwatMotor, GPalmPoliceSwatHoldMin, GPalmPoliceSwatHoldMax, GPalmPoliceSwatStand, GPalmPoliceSwatSide, GPalmPoliceSwatFrom, GPalmPoliceSwatBrake, GPalmPoliceSwatRoom);
+        }
+
+    }
+    return GPalmPoliceNear;
+}
+
+void FPalmPoliceNear::FleetSpawned(UWorld* World)
+{
+    if (!On() || !World) return;
+
+    const UStaticMesh* Plane = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Plane.Plane"));
+    const UMaterialInterface* Glow = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/PalmHeat/BlastFx/Materials/M_PalmGlow.M_PalmGlow"));
+    int32 Units = 0;
+    for (TActorIterator<APalmVehicle> It(World); It; ++It) { if (It->bPatrolUnit && It->Kind == EPalmVehicleKind::Car) ++Units; }
+    UE_LOG(LogTemp, Display, TEXT("PALM_POLICENEAR fleet patrol_cars=%d plane=%d glow=%d"), Units, Plane ? 1 : 0, Glow ? 1 : 0);
+}
+
+void FPalmPoliceNear::SwatTrailStep(const APawn* Pawn)
+{
+    const APalmVehicle* His = Cast<APalmVehicle>(Pawn);
+    if (GPalmPoliceSwat == 0 || (!GPalmPoliceSwatUnit.IsValid() && !CarAlone()  ) || !His || !His->Driver || !His->IsRoadVehicle() || His == GPalmPoliceSwatUnit.Get())
+    {
+        if (GPalmSwatTrail.Num() != 0 || GPalmSwatTrailOf.IsValid()) { GPalmSwatTrail.Reset(); GPalmSwatTrailOf = nullptr; GPalmSwatTrailAt[0] = GPalmSwatTrailAt[1] = 0; }
+        return;
+    }
+    if (GPalmSwatTrailOf.Get() != His) { GPalmSwatTrail.Reset(); GPalmSwatTrailOf = His; GPalmSwatTrailAt[0] = GPalmSwatTrailAt[1] = 0; }
+    const FVector At = His->GetActorLocation();
+    if (GPalmSwatTrail.Num() == 0 || FVector::DistSquared2D(GPalmSwatTrail.Last().At, At) >= FMath::Square(100.))
+    {
+        if (GPalmSwatTrail.Num() >= 6000) { GPalmSwatTrail.RemoveAt(0, 1000); GPalmSwatTrailAt[0] = FMath::Max(0, GPalmSwatTrailAt[0] - 1000); GPalmSwatTrailAt[1] = FMath::Max(0, GPalmSwatTrailAt[1] - 1000); }
+        GPalmSwatTrail.Add({At, float(His->Road.Velocity.Size2D())});
+    }
+}
+
+bool FPalmPoliceNear::Seen(UWorld& World, const FView& View, const APalmVehicle& V, const FVector& Centre, float Yaw, const FCollisionQueryParams& Query, int32* OutInPicture)
+{
+    if (OutInPicture) *OutInPicture = 0;
+    if (!View.bOk) return true;
+    const FVector E = V.Hull->GetUnscaledBoxExtent();
+    const FRotationMatrix M(FRotator(0., double(Yaw), 0.));
+    const FVector F = M.GetUnitAxis(EAxis::X) * E.X, R = M.GetUnitAxis(EAxis::Y) * E.Y;
+    const double Low = -E.Z * .5, High = E.Z + 45.;
+    FVector Points[10];
+    int32 N = 0;
+    for (double Sx : {-1., 1.}) for (double Sy : {-1., 1.}) for (double Z : {Low, High}) Points[N++] = Centre + F * Sx + R * Sy + FVector(0., 0., Z);
+    Points[N++] = Centre;
+    Points[N++] = Centre + FVector(0., 0., High);
+    int32 In = 0;
+    bool bSeen = false;
+    for (const FVector& P : Points)
+    {
+        if (!View.InPicture(P)) continue;
+        ++In;
+        FHitResult Hit;
+        const double Away = FVector::Dist(View.Loc, P);
+
+        const bool bCovered = World.LineTraceSingleByObjectType(Hit, View.Loc, P, FCollisionObjectQueryParams(ECC_WorldStatic), Query)
+            && Hit.Distance > 250.f && double(Hit.Distance) < Away - 60.;
+        if (!bCovered) bSeen = true;
+    }
+    if (OutInPicture) *OutInPicture = In;
+    return bSeen;
+}
+
+bool FPalmPoliceNear::TryPut(UWorld& World, APlayerController& PC, APawn& Pawn, int32 Level, bool bSwat)
+{
+    const FVector Him = Pawn.GetActorLocation();
+    const bool bClip = ClipPolice::On(&World);
+    const FView View = FView::Of(PC);
+    const unsigned long long Frame = (unsigned long long)GFrameCounter;
+    const double Now = World.GetTimeSeconds();
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(PalmPoliceNear), false);
+    Query.AddIgnoredActor(&Pawn);
+    if (const APalmController* Palm = Cast<APalmController>(&PC)) { if (const AGulfCharacter* Hero = Palm->GetHero()) Query.AddIgnoredActor(Hero); }
+
+    const auto Join = [](APalmVehicle* Unit)
+    {
+        GPalmPoliceSwatUnit = Unit;
+        GPalmPoliceSwatTopWas = Unit->Road.TopSpeed; GPalmPoliceSwatMotorWas = Unit->Road.MotorAcceleration;
+        Unit->Road.TopSpeed = FMath::Max(Unit->Road.TopSpeed, GPalmPoliceSwatTop);
+        Unit->Road.MotorAcceleration = FMath::Max(Unit->Road.MotorAcceleration, GPalmPoliceSwatMotor);
+
+        GPalmPoliceSwatBaseMotorWas = Unit->BaseMotorAcceleration;
+        Unit->BaseMotorAcceleration = FMath::Max(Unit->BaseMotorAcceleration, GPalmPoliceSwatMotor);
+        GPalmPoliceSwatBrakeWas = Unit->Road.BrakeDeceleration;
+        if (GPalmPoliceSwatBrake > 0.f) Unit->Road.BrakeDeceleration = FMath::Max(Unit->Road.BrakeDeceleration, GPalmPoliceSwatBrake);
+        Unit->bPatrolUnit = true;
+    };
+
+    APalmVehicle* Unit = nullptr;
+    double UnitAway = 1.e12;
+    int32 Units = 0, Busy = 0, InPicture = 0;
+    for (TActorIterator<APalmVehicle> It(&World); It; ++It)
+    {
+        APalmVehicle& V = **It;
+
+        bool bCandidate = bSwat ? (V.ModelId == TEXT("SwatTruck") && !V.bPatrolUnit) : (V.bPatrolUnit && &V != GPalmPoliceSwatUnit.Get());
+
+        if (bClip && !bSwat) bCandidate = V.ModelId == TEXT("PoliceCruiser") && &V != GPalmPoliceSwatUnit.Get();
+
+        if (!bCandidate || V.Kind != EPalmVehicleKind::Car) continue;
+        ++Units;
+        if (V.IsHidden() || V.Driver || &V == &Pawn || V.IsBoarding() || V.Walker.IsValid()) { ++Busy; continue; }
+        const FVector At = V.GetActorLocation();
+        const double Road = RoadDistance(At, Him);
+        if (!bSwat && !bClip   && Road <= double(GSet.NearRoad))
+        {
+            UE_LOG(LogTemp, Display, TEXT("PALM_POLICENEAR none reason=near unit=%s at (%.0f,%.0f) road %.0f him (%.0f,%.0f) level %d frame %llu t=%.3f"),
+                *V.GetName(), At.X, At.Y, Road, Him.X, Him.Y, Level, Frame, Now);
+            return true;
+        }
+        FCollisionQueryParams Mine = Query;
+        Mine.AddIgnoredActor(&V);
+        if (Seen(World, View, V, At, float(V.GetActorRotation().Yaw), Mine))
+        {
+            ++InPicture;
+
+            if (!Law::On() || &V != Law::GLeft[bSwat ? 0 : 1].Get() || FVector::DistSquared2D(At, Him) > 6000. * 6000.) continue;
+            V.Route.Reset(); V.NextStop = 0;
+            if (bSwat) Join(&V); else { V.bPatrolUnit = true; Law::GCar = &V; }
+            V.PoliceUpdate = 0.f; V.DrivePolice(0.f);
+            UE_LOG(LogTemp, Display, TEXT("PALM_LAW back on the call unit=%s id=%s at (%.0f,%.0f) dist %.0f t=%.3f"), *V.GetName(), *V.ModelId, At.X, At.Y, FVector::Dist2D(At, Him), Now);
+            return true;
+        }
+        const double Away = FVector::Dist2D(At, Him);
+        if (Away < UnitAway) { UnitAway = Away; Unit = &V; }
+    }
+    if (!Unit)
+    {
+        if (!bSwat || GPalmPoliceSwatDiag != 0)
+        UE_LOG(LogTemp, Display, TEXT("PALM_POLICENEAR none reason=%s patrol_cars=%d busy=%d in_picture=%d him (%.0f,%.0f) level %d frame %llu t=%.3f"),
+            InPicture ? TEXT("unit-in-picture") : TEXT("no-free-unit"), Units, Busy, InPicture, Him.X, Him.Y, Level, Frame, Now);
+        return false;
+    }
+
+    struct FSpot { FVector At, Fwd; double Road, Away; };
+    TArray<FSpot, TInlineAllocator<64>> Spots;
+    static const double Radii[] = {8000., 7500., 8500., 7100., 8900.};
+    static const double SwatRadii[] = {8000., 7500., 8500., 7100., 8900., 7300., 7700., 8200., 8700.};
+
+    static const double SideTruckRadii[] = {8000., 7500., 8500., 7100., 8900., 7300., 7700., 8200., 8700., 6700., 9300., 6300., 9700., 5900., 10100., 5500., 10500., 11000.};
+    static const double SideCarRadii[] = {8000., 8500., 8900., 9300., 9700., 10100., 10500., 11000., 11500., 12000., 12500., 7500., 7100.};
+    const bool bSideRadii = GPalmPoliceSwat != 0 && GPalmPoliceSwatFrom != 0;
+    for (double R : bSideRadii ? (bSwat ? MakeArrayView(SideTruckRadii) : MakeArrayView(SideCarRadii)) : MakeArrayView(bSwat ? SwatRadii : Radii, bSwat ? UE_ARRAY_COUNT(SwatRadii) : UE_ARRAY_COUNT(Radii)))
+    {
+        if (!bSideRadii && (R < double(GSet.PutMin) || R > double(GSet.PutMax))) continue;
+        for (double Y0 : Avenues) for (double S : {-1., 1.})
+        {
+            const double LaneY = Y0 - S * LaneOff, Dy = LaneY - Him.Y;
+            if (FMath::Abs(Dy) >= R) continue;
+            const double X = Him.X + S * FMath::Sqrt(R * R - Dy * Dy);
+            if (FMath::Abs(X) > 19200. - 600.) continue;
+            bool bJunction = false;
+            for (double X0 : Streets) bJunction |= FMath::Abs(X - X0) < 900.;
+            if (!bJunction) Spots.Add({FVector(X, LaneY, 0.), FVector(-S, 0., 0.), 0., R});
+        }
+        for (double X0 : Streets) for (double S : {-1., 1.})
+        {
+            const double LaneX = X0 + S * LaneOff, Dx = LaneX - Him.X;
+            if (FMath::Abs(Dx) >= R) continue;
+            const double Y = Him.Y + S * FMath::Sqrt(R * R - Dx * Dx);
+            if (Y > -600. || Y < -16000. + 600.) continue;
+            bool bJunction = false;
+            for (double Y0 : Avenues) bJunction |= FMath::Abs(Y - Y0) < 900.;
+            if (!bJunction) Spots.Add({FVector(LaneX, Y, 0.), FVector(0., -S, 0.), 0., R});
+        }
+    }
+
+    if (bClip)
+    {
+        Spots.Reset();
+        double HimAlong = 0., HimSide = 0.;
+        int32 Own = ClipPolice::NearestLane(Him, 3000., 600., nullptr, HimAlong, HimSide);
+
+        if (Own < 0 && Law::On()) Own = ClipPolice::NearestLane(Him, 11000., 2600., nullptr, HimAlong, HimSide);
+        for (const int32 Street : {Own, Own >= 0 && Law::GOtherLane ? PalmMapBeach::Lanes[Own].uturn : -1})
+        {
+            if (Street < 0) continue;
+            const ClipPolice::FLaneCm L = ClipPolice::Lane(Street);
+            const FVector2D ToHim(Him.X - L.A.X, Him.Y - L.A.Y);
+            HimAlong = FVector2D::DotProduct(ToHim, L.Dir); HimSide = ToHim.X * -L.Dir.Y + ToHim.Y * L.Dir.X;
+            for (double R : bSwat ? MakeArrayView(SideTruckRadii) : MakeArrayView(SideCarRadii))
+            {
+                if (R <= FMath::Abs(HimSide) + 100.) continue;
+                const FVector2D P = L.A + L.Dir * (HimAlong - FMath::Sqrt(R * R - HimSide * HimSide));
+                for (int32 K = 0; K < PalmMapBeach::LaneCount; ++K)
+                {
+                    const ClipPolice::FLaneCm M = ClipPolice::Lane(K);
+                    if (FVector2D::DotProduct(M.Dir, L.Dir) < .99) continue;
+                    const FVector2D To = P - M.A;
+                    const double Along = FVector2D::DotProduct(To, M.Dir), Side = To.X * -M.Dir.Y + To.Y * M.Dir.X;
+                    if (Along < 600. || Along > M.Len - 600. || FMath::Abs(Side) > 60.) continue;
+                    Spots.Add({FVector(P.X, P.Y, 0.), FVector(L.Dir.X, L.Dir.Y, 0.), 0., R});
+                    break;
+                }
+            }
+        }
+        for (FSpot& Spot : Spots) Spot.Road = FVector::Dist2D(Spot.At, Him);
+    }
+    else
+
+    for (FSpot& Spot : Spots) Spot.Road = RoadDistance(Spot.At, Him);
+    Spots.StableSort([](const FSpot& A, const FSpot& B) { return A.Road < B.Road; });
+
+    const FVector From = Unit->GetActorLocation();
+    const double UnitGround = From.Z - double(Unit->GroundOffset);
+    const FVector Extent = Unit->Hull->GetUnscaledBoxExtent();
+    FCollisionQueryParams Mine = Query;
+    Mine.AddIgnoredActor(Unit);
+
+    const APalmVehicle* SwatOther = nullptr;
+    if (bSwat && GPalmPoliceSwatOtherSideOnly)
+        for (TActorIterator<APalmVehicle> It(&World); It && !SwatOther; ++It) { if (It->bPatrolUnit && It->bResponding && It->Kind == EPalmVehicleKind::Car && *It != Unit) SwatOther = *It; }
+
+    const bool bSide = GPalmPoliceSwat != 0 && GPalmPoliceSwatFrom != 0;
+    const double SideSign = GPalmPoliceSwatFrom > 0 ? 1. : -1.;
+    double SideAvenue = 0., SideOff = 1.e9;
+    for (double Y : Avenues) { if (FMath::Abs(Him.Y - Y) < SideOff) { SideOff = FMath::Abs(Him.Y - Y); SideAvenue = Y; } }
+    const APalmVehicle* SideTruck = (bSide && !bSwat) ? GPalmPoliceSwatUnit.Get() : nullptr;
+    int32 Tried = 0, SeenSpots = 0, Blocked = 0;
+    int32 Why[4] = {};
+    for (int32 Pass = 0; Pass < 2; ++Pass)
+    for (const FSpot& Spot : Spots)
+    {
+        if (Pass == 0) ++Tried;
+
+        if (bClip)
+        {
+            if (SideTruck && FVector::DotProduct(SideTruck->GetActorLocation() - Spot.At, Spot.Fwd) < 1500.) continue;
+        }
+        else
+
+        if (bSide)
+        {
+            if (FMath::Abs(Spot.At.Y - SideAvenue) > 200. || (Spot.At.X - Him.X) * SideSign <= 0. || Spot.Fwd.X * SideSign >= 0.) continue;
+            if (SideTruck && (Spot.At.X - SideTruck->GetActorLocation().X) * SideSign < 1500.) continue;
+        }
+        else
+        if (SwatOther && FVector::DotProduct((Spot.At - Him).GetSafeNormal2D(), (SwatOther->GetActorLocation() - Him).GetSafeNormal2D()) > -.5) continue;
+        FHitResult Floor;
+        FVector Place = Spot.At;
+        Place.Z = UnitGround;
+        if (!Unit->Surface(Place, Floor) || FMath::Abs(Floor.ImpactPoint.Z - UnitGround) > 60.) { if (Pass == 0) { ++Blocked; ++Why[0]; } continue; }
+        Place.Z = Floor.ImpactPoint.Z + double(Unit->GroundOffset) + 2.;
+        const float Yaw = float(Spot.Fwd.Rotation().Yaw);
+        int32 Points = 0;
+        if (Seen(World, View, *Unit, Place, Yaw, Mine, &Points)) { if (Pass == 0) ++SeenSpots; continue; }
+        if ((Pass == 0) != (Points == 0)) continue;
+        const FRotator Facing(0., double(Yaw), 0.);
+        if (World.OverlapBlockingTestByChannel(Place + FVector(0., 0., 12.), Facing.Quaternion(), ECC_Pawn, FCollisionShape::MakeBox(Extent), Mine))
+        {
+            ++Blocked; ++Why[1];
+            if (bSwat && GPalmPoliceSwatDiag != 0)
+            {
+                TArray<FOverlapResult> Found;
+                World.OverlapMultiByChannel(Found, Place + FVector(0., 0., 12.), Facing.Quaternion(), ECC_Pawn, FCollisionShape::MakeBox(Extent), Mine);
+                for (int32 I = 0; I < FMath::Min(Found.Num(), 3); ++I)
+                    UE_LOG(LogTemp, Display, TEXT("PALM_POLICESWAT diag stands at (%.0f,%.0f) pass=%d actor=%s component=%s block=%d at (%.0f,%.0f,%.0f)"), Place.X, Place.Y, Pass + 1, *GetNameSafe(Found[I].GetActor()), *GetNameSafe(Found[I].GetComponent()),
+                        Found[I].bBlockingHit ? 1 : 0, Found[I].GetComponent() ? Found[I].GetComponent()->Bounds.Origin.X : 0., Found[I].GetComponent() ? Found[I].GetComponent()->Bounds.Origin.Y : 0., Found[I].GetComponent() ? Found[I].GetComponent()->Bounds.Origin.Z : 0.);
+            }
+            continue;
+        }
+        const FVector Nose = Place + Spot.Fwd * (Extent.X + 60.) + FVector(0., 0., 12.);
+
+        const bool bCalm = bSwat || bSide;
+        const double FreeAhead = bCalm ? 1200. : double(GSet.FreeAhead), ClearCars = bCalm ? 1100. : double(GSet.ClearCars);
+        const float Roll = bCalm ? FMath::Min(GSet.Roll, 650.f) : GSet.Roll;
+        if (World.SweepTestByChannel(Nose, Nose + Spot.Fwd * FreeAhead, Facing.Quaternion(), ECC_Pawn,
+            FCollisionShape::MakeBox(FVector(40., Extent.Y, Extent.Z * .8)), Mine)) { ++Blocked; ++Why[2]; continue; }
+
+        bool bCarNear = false;
+        const FVector Side(-Spot.Fwd.Y, Spot.Fwd.X, 0.);
+        for (TActorIterator<APalmVehicle> It(&World); It && !bCarNear; ++It)
+        {
+            if (*It == Unit || It->IsHidden()) continue;
+            const FVector To = It->GetActorLocation() - Place;
+            bCarNear = FMath::Abs(FVector::DotProduct(To, Side)) < 230. && FMath::Abs(FVector::DotProduct(To, Spot.Fwd)) < ClearCars;
+        }
+        if (bCarNear) { ++Blocked; ++Why[3]; continue; }
+
+        Unit->SetActorLocationAndRotation(Place, Facing, false, nullptr, ETeleportType::TeleportPhysics);
+        Unit->Road.ResetMotion();
+        Unit->Road.Velocity = Spot.Fwd * double(Roll);
+        Unit->Speed = Roll; Unit->VerticalSpeed = 0.f; Unit->Throttle = Unit->Steering = 0.f;
+        Unit->RoadWaypoint = FVector::ZeroVector;
+        if (Law::On()) { Unit->Route.Reset(); Unit->NextStop = 0; }
+        Unit->SetActorTickEnabled(true);
+        UE_LOG(LogTemp, Display, TEXT("PALM_POLICENEAR put unit=%s id=%s from (%.0f,%.0f) to (%.0f,%.0f) yaw %.0f dist %.0f road %.0f was %.0f seen=0 in_picture_points=%d pass=%d spots=%d tried=%d seen_spots=%d blocked=%d level %d him (%.0f,%.0f) in_car=%d cam (%.0f,%.0f,%.0f) cam_yaw %.0f fov %.0f frame %llu t=%.3f"),
+            *Unit->GetName(), *Unit->ModelId, From.X, From.Y, Place.X, Place.Y, Yaw, FVector::Dist2D(Place, Him), Spot.Road, FVector::Dist2D(From, Him), Points, Pass + 1,
+            Spots.Num(), Tried, SeenSpots, Blocked, Level, Him.X, Him.Y, Cast<APalmVehicle>(&Pawn) ? 1 : 0, View.Loc.X, View.Loc.Y, View.Loc.Z, View.Yaw, View.Fov, Frame, Now);
+
+        if (bSwat)
+        {
+            Join(Unit);
+            UE_LOG(LogTemp, Display, TEXT("PALM_POLICESWAT joined unit=%s id=%s at (%.0f,%.0f) yaw %.0f dist %.0f mass %.0f top %.0f>%.0f motor %.0f>%.0f hold %.0f-%.0f stand %.0f not_free: surface=%d stands=%d road_before=%d car_in_lane=%d unit_ground %.1f box (%.0f,%.0f,%.0f) frame %llu t=%.3f"),
+                *Unit->GetName(), *Unit->ModelId, Place.X, Place.Y, Yaw, FVector::Dist2D(Place, Him), Unit->Road.MassKg, GPalmPoliceSwatTopWas, Unit->Road.TopSpeed,
+                GPalmPoliceSwatMotorWas, Unit->Road.MotorAcceleration, GPalmPoliceSwatHoldMin, GPalmPoliceSwatHoldMax, GPalmPoliceSwatStand, Why[0], Why[1], Why[2], Why[3], UnitGround, Extent.X, Extent.Y, Extent.Z, Frame, Now);
+        }
+
+        if (bClip && !bSwat) { Unit->bPatrolUnit = true; Law::GCar = Unit; }
+        Unit->PoliceUpdate = 0.f;
+        Unit->DrivePolice(0.f);
+        return true;
+    }
+    if ((!bSwat && !bSide) || GPalmPoliceSwatDiag != 0)
+    UE_LOG(LogTemp, Display, TEXT("PALM_POLICENEAR none reason=no-place unit=%s at (%.0f,%.0f) spots=%d seen_spots=%d blocked=%d him (%.0f,%.0f) cam_yaw %.0f fov %.0f level %d frame %llu t=%.3f"),
+        *Unit->GetName(), From.X, From.Y, Spots.Num(), SeenSpots, Blocked, Him.X, Him.Y, View.Yaw, View.Fov, Level, Frame, Now);
+    return false;
+}
+
+void FPalmPoliceNear::WorldTick(UWorld* World, ELevelTick, float)
+{
+    if (!World || !World->IsGameWorld() || !On()) return;
+    static TWeakObjectPtr<UWorld> Known;
+    static int32 Last = 0;
+    static bool bDone = false, bOpen = false;
+    static double OpenedAt = 0.;
+    if (Known.Get() != World) { Known = World; Last = 0; bDone = bOpen = false; GPalmPoliceNearBars.Reset(); }
+
+    ClipPolice::GLive = ClipPolice::On(World);
+    if (ClipPolice::GLive)
+    {
+        static TWeakObjectPtr<UWorld> ClipKnown;
+        if (ClipKnown.Get() != World)
+        {
+            ClipKnown = World;
+            if (GPalmPoliceSwat == 0) CVarPalmPoliceSwat->Set(1, ECVF_SetByCode);
+            if (GPalmPoliceSwatFrom == 0) GPalmPoliceSwatFrom = 1;
+            FParse::Value(FCommandLine::Get(), TEXT("-PalmClipPoliceGlow="), ClipPolice::GGlow);
+            FParse::Value(FCommandLine::Get(), TEXT("-PalmClipPoliceLight="), ClipPolice::GLight);
+            FParse::Value(FCommandLine::Get(), TEXT("-PalmClipPoliceHead="), ClipPolice::GHead);
+            int32 Trucks = 0, Cruisers = 0;
+            for (TActorIterator<APalmVehicle> It(World); It; ++It) { if (It->ModelId == TEXT("SwatTruck")) ++Trucks; else if (It->ModelId == TEXT("PoliceCruiser")) ++Cruisers; }
+            UE_LOG(LogTemp, Display, TEXT("PALM_CLIPPOLICE start value=1 map=%s lanes=%d wanted_rises=1 swat=%d from=%d trucks=%d cruisers=%d top %.0f motor %.0f brake %.0f hold %.0f-%.0f stand %.0f lights: glow %.0f light %.0f bar %.0f head %.0f (shares %.2f %.2f %.2f of the night's)"),
+                PalmMap::Of(World).Key, PalmMapBeach::LaneCount, GPalmPoliceSwat, GPalmPoliceSwatFrom, Trucks, Cruisers, GPalmPoliceSwatTop, GPalmPoliceSwatMotor, GPalmPoliceSwatBrake,
+                GPalmPoliceSwatHoldMin, GPalmPoliceSwatHoldMax, GPalmPoliceSwatStand, GSet.Lamp[2] * ClipPolice::GGlow, GSet.Light[2] * ClipPolice::GLight, GSet.Bar[2], GSet.Head[2] * ClipPolice::GHead,
+                ClipPolice::GGlow, ClipPolice::GLight, ClipPolice::GHead);
+        }
+    }
+
+    APalmController* PC = Cast<APalmController>(World->GetFirstPlayerController());
+    const AGulfCharacter* Hero = PC ? PC->GetHero() : nullptr;
+    APawn* Pawn = PC ? PC->GetPawn() : nullptr;
+    if (!Hero || !Pawn || Hero->IsDead()) return;
+
+    if (Law::On() && !Hero->IsActorTickEnabled()) PC->GetHero()->StarsGoDown();
+    const int32 Level = Hero->GetWantedLevel();
+    const double Now = World->GetTimeSeconds();
+    if (Level <= 0) bDone = bOpen = false;
+    else if (Level >= 2 && Last < 2 && !bDone && !bOpen)
+    {
+        bOpen = true; OpenedAt = Now;
+        UE_LOG(LogTemp, Display, TEXT("PALM_POLICENEAR rise level %d>%d him (%.0f,%.0f) frame %llu t=%.3f"), Last, Level,
+            Pawn->GetActorLocation().X, Pawn->GetActorLocation().Y, (unsigned long long)GFrameCounter, Now);
+    }
+
+    const bool bLaw = Law::On();
+    const bool bTryNow = !bLaw || (Level >= 2 && (Now - OpenedAt < 2. || GFrameCounter % 15 == 0));
+
+    Law::GOtherLane = bLaw && Now - OpenedAt > (Cast<APalmVehicle>(Pawn) ? 1.5 : 8.);
+
+    struct FStood { FVector At = FVector::ZeroVector; double From = 0.; };
+    static FStood Stood[2];
+    static bool bAgain = false;
+
+    double OnAlong = 0., OnSide = 0.;
+    const bool bOnStreet = bLaw && ClipPolice::NearestLane(Pawn->GetActorLocation(), 3000., 600., nullptr, OnAlong, OnSide) >= 0;
+    const auto Stuck = [&](const APalmVehicle* U, FStood& S)
+    {
+        const FVector At = U ? U->GetActorLocation() : FVector::ZeroVector;
+        if (!bLaw || Level < 2 || !U || !U->bPatrolUnit || U->IsHidden() || !Cast<APalmVehicle>(Pawn) || !bOnStreet || Now < S.From || FVector::Dist2D(At, S.At) > 300. || FVector::Dist2D(At, Pawn->GetActorLocation()) < 4500.) { S.At = At; S.From = Now; }
+        if (Now - S.From < 4. || Hero->IsSearching()) return false;
+        FCollisionQueryParams Query(SCENE_QUERY_STAT(PalmLawAgain), false);
+        Query.AddIgnoredActor(Pawn); Query.AddIgnoredActor(Hero); Query.AddIgnoredActor(U);
+        return !Seen(*World, FView::Of(*PC), *U, At, float(U->GetActorRotation().Yaw), Query);
+    };
+    if (Level <= 0) bAgain = false;
+    if (Stuck(Law::GCar.Get(), Stood[1])) { bOpen = bAgain = true; bDone = false; OpenedAt = Stood[1].From = Now; }
+    if (bOpen && !bDone && bTryNow && GPalmPoliceSwat != 0 && GPalmPoliceSwatFrom != 0)
+    {
+
+        if (GPalmPoliceSwatUnit.IsValid() || Now - OpenedAt >= 10. || (bAgain && !Law::GTruckDue))
+        {
+            const bool bHad = TryPut(*World, *PC, *Pawn, Level);
+            if (bHad || (!bLaw && Now - OpenedAt >= 20.))
+            {
+                if (!bHad) UE_LOG(LogTemp, Display, TEXT("PALM_POLICESWAT patrol car not put: no free place on side %d behind the truck within 20 s frame %llu t=%.3f"), GPalmPoliceSwatFrom, (unsigned long long)GFrameCounter, Now);
+                bDone = true; bOpen = false;
+            }
+        }
+    }
+    else
+    if (bOpen && !bDone && bTryNow)
+    {
+        const bool bHad = TryPut(*World, *PC, *Pawn, Level);
+        if (bHad || Now - OpenedAt >= double(GSet.TrySeconds)) { bDone = true; bOpen = false; }
+    }
+
+    {
+        static bool bSwatOpen = false, bSwatDone = false;
+        static double SwatOpenedAt = 0.;
+        static TWeakObjectPtr<UWorld> SwatKnown;
+        if (SwatKnown.Get() != World) { SwatKnown = World; bSwatOpen = bSwatDone = false; GPalmPoliceSwatUnit = nullptr; Law::GCar = Law::GLeft[0] = Law::GLeft[1] = nullptr; }
+        if (Level <= 0) bSwatOpen = bSwatDone = false;
+        else if (GPalmPoliceSwat != 0 && Level >= 2 && Last < 2 && !bSwatDone && !bSwatOpen && !GPalmPoliceSwatUnit.IsValid()) { bSwatOpen = true; SwatOpenedAt = Now; }
+        if (bSwatOpen && bTryNow && GPalmPoliceSwat != 0)
+        {
+            const bool bSide = GPalmPoliceSwatFrom != 0;
+            GPalmPoliceSwatOtherSideOnly = !bSide && Now - SwatOpenedAt < 6.;
+            const bool bPut = TryPut(*World, *PC, *Pawn, Level, true) && GPalmPoliceSwatUnit.IsValid();
+            if (bPut || (!bLaw && Now - SwatOpenedAt >= (bSide ? 10. : 8.)))
+            {
+                if (!bPut) UE_LOG(LogTemp, Display, TEXT("PALM_POLICESWAT not put: no free place within %.0f s side %d him (%.0f,%.0f) frame %llu t=%.3f"), bSide ? 10. : 8., GPalmPoliceSwatFrom, Pawn->GetActorLocation().X, Pawn->GetActorLocation().Y, (unsigned long long)GFrameCounter, Now);
+                bSwatDone = true; bSwatOpen = false;
+            }
+        }
+        if (APalmVehicle* Truck = GPalmPoliceSwatUnit.Get())
+        {
+            const bool bTaken = Truck->Driver || Truck->IsBoarding() || !Truck->bPatrolUnit;
+            const bool bWreck = Wreck(*Truck);
+            const bool bStuck = !bTaken && !bWreck && Stuck(Truck, Stood[0]);
+            if (bTaken || bWreck || bStuck || GPalmPoliceSwat == 0 || (Level <= 0 && !Truck->bResponding))
+            {
+                Truck->Road.TopSpeed = GPalmPoliceSwatTopWas; Truck->Road.MotorAcceleration = GPalmPoliceSwatMotorWas;
+                if (GPalmPoliceSwatBaseMotorWas > 0.f) Truck->BaseMotorAcceleration = GPalmPoliceSwatBaseMotorWas;
+                if (GPalmPoliceSwatBrakeWas > 0.f) Truck->Road.BrakeDeceleration = GPalmPoliceSwatBrakeWas;
+                if (!bTaken) { Truck->bPatrolUnit = Truck->bResponding = false; Truck->Throttle = Truck->Steering = 0.f; Truck->RoadWaypoint = FVector::ZeroVector; }
+                if (bWreck || bStuck) Truck->Road.ResetMotion();
+                else if (bLaw && !bTaken) Leave(*Truck);
+                if (bStuck) { bSwatOpen = true; bSwatDone = false; SwatOpenedAt = OpenedAt = Now; }
+                UE_LOG(LogTemp, Display, TEXT("PALM_POLICESWAT released unit=%s why=%s at (%.0f,%.0f) top %.0f motor %.0f frame %llu t=%.3f"), *Truck->GetName(),
+                    bWreck ? TEXT("blown-up") : bTaken ? TEXT("taken") : bStuck ? TEXT("stuck") : GPalmPoliceSwat == 0 ? TEXT("switch-off") : TEXT("call-over"), Truck->GetActorLocation().X, Truck->GetActorLocation().Y,
+                    Truck->Road.TopSpeed, Truck->Road.MotorAcceleration, (unsigned long long)GFrameCounter, Now);
+                GPalmPoliceSwatUnit = nullptr;
+            }
+        }
+
+        if (APalmVehicle* Car = bLaw ? Law::GCar.Get() : nullptr)
+        {
+            const bool bTaken = Car->Driver || Car->IsBoarding() || !Car->bPatrolUnit;
+            if (bTaken || (Level <= 0 && !Car->bResponding)) { Law::GCar = nullptr; if (!bTaken) Leave(*Car); }
+        }
+        Law::GTruckDue = bSwatOpen;
+        if (bLaw) AfterCall(*World, *PC, *Pawn, Level, Now);
+    }
+    SwatTrailStep(Pawn);
+
+    Last = Level;
+}
+
+bool FPalmPoliceNear::Wreck(const APalmVehicle& W) { return Law::On() && W.IsHidden() && W.ModelId == TEXT("SwatTruck"); }
+bool FPalmPoliceNear::CarAlone() { return Law::On() && Law::GCar.IsValid() && Law::GCar->bPatrolUnit; }
+
+void FPalmPoliceNear::Leave(APalmVehicle& V)
+{
+    V.bPatrolUnit = V.bResponding = false; V.Throttle = V.Steering = 0.f; V.RoadWaypoint = FVector::ZeroVector;
+    V.Route.Reset(); V.NextStop = 0; V.TrafficSpeed = 680.f;
+    const FVector Here = V.GetActorLocation(), Fwd = V.GetActorForwardVector();
+    const FVector2D Heading(Fwd.X, Fwd.Y);
+    double Along = 0., Side = 0.;
+    int32 I = ClipPolice::NearestLane(Here, 700., 2600., &Heading, Along, Side);
+    if (I < 0) I = ClipPolice::NearestLane(Here, 700., 0., nullptr, Along, Side);
+    TArray<int32> Way;
+    if (I >= 0 && Law::Round(I, Way))
+        for (int32 K = 0; K < Way.Num(); ++K)
+        {
+            const ClipPolice::FLaneCm A = ClipPolice::Lane(Way[K]), B = ClipPolice::Lane(Way[(K + 1) % Way.Num()]);
+            const double Cross = FVector2D::CrossProduct(A.Dir, B.Dir);
+            if (FMath::Abs(Cross) < .3) continue;
+            const FVector2D P = A.A + A.Dir * (FVector2D::CrossProduct(B.A - A.A, B.Dir) / Cross);
+            V.Route.Add(FVector(P.X, P.Y, 0.));
+        }
+    if (V.Route.Num() < 3) V.Route.Reset();
+    V.SetActorTickEnabled(true);
+    Law::GLeft[V.ModelId == TEXT("SwatTruck") ? 0 : 1] = &V;
+    UE_LOG(LogTemp, Display, TEXT("PALM_LAW leaves unit=%s id=%s lane=%d corners=%d at (%.0f,%.0f) t=%.3f"), *V.GetName(), *V.ModelId, I, V.Route.Num(), Here.X, Here.Y, V.GetWorld()->GetTimeSeconds());
+}
+
+void FPalmPoliceNear::AfterCall(UWorld& World, const APlayerController& PC, const APawn& Pawn, int32 Level, double Now)
+{
+    static double Next = 0.;
+    if (Now < Next && Now > Next - 1.) return;
+    Next = Now + .5;
+    const FView View = FView::Of(PC);
+    const FVector Him = Pawn.GetActorLocation();
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(PalmLaw), false);
+    Query.AddIgnoredActor(&Pawn);
+    for (int32 I = 0; I < 2; ++I)
+    {
+        APalmVehicle* V = Law::GLeft[I].Get();
+        if (!V) continue;
+        if (V->Driver || V->IsHidden() || V->bPatrolUnit) { Law::GLeft[I] = nullptr; continue; }
+        const FVector From = V->GetActorLocation(), Home = Law::Homes[I] + FVector(0., 0., double(V->GroundOffset));
+        if (V->IsBoarding() || V->Walker.IsValid() || FVector::Dist2D(From, Him) < 3000. || FVector::Dist2D(Home, Him) < 3000.) continue;
+        FCollisionQueryParams Mine = Query;
+        Mine.AddIgnoredActor(V);
+        if (Seen(World, View, *V, From, float(V->GetActorRotation().Yaw), Mine) || Seen(World, View, *V, Home, 0.f, Mine)) continue;
+        if (World.OverlapBlockingTestByChannel(Home + FVector(0., 0., 12.), FQuat::Identity, ECC_Pawn, FCollisionShape::MakeBox(V->Hull->GetUnscaledBoxExtent()), Mine)) continue;
+        V->Route.Reset(); V->NextStop = 0;
+        V->SetActorLocationAndRotation(Home, FRotator::ZeroRotator, false, nullptr, ETeleportType::TeleportPhysics);
+        V->Road.ResetMotion(); V->Speed = V->VerticalSpeed = V->Throttle = V->Steering = 0.f;
+        V->SetActorTickEnabled(false);
+        Law::GLeft[I] = nullptr;
+        UE_LOG(LogTemp, Display, TEXT("PALM_LAW parked unit=%s id=%s from (%.0f,%.0f) t=%.3f"), *V->GetName(), *V->ModelId, From.X, From.Y, Now);
+    }
+
+    if (AGulfCharacter* Hero = Level >= 2 && Cast<APalmController>(&PC) ? Cast<APalmController>(&PC)->GetHero() : nullptr)
+        for (const APalmVehicle* U : {GPalmPoliceSwatUnit.Get(), Law::GCar.Get()})
+        {
+            if (!U || !U->bResponding || U->IsHidden() || FVector::DistSquared(U->GetActorLocation(), Him) > 6200. * 6200.) continue;
+            FCollisionQueryParams Sight = Query;
+            Sight.AddIgnoredActor(Hero);
+            for (TActorIterator<APalmVehicle> It(&World); It; ++It) Sight.AddIgnoredActor(*It);
+            FHitResult Cover;
+            if (!World.LineTraceSingleByChannel(Cover, U->GetActorLocation() + FVector(0., 0., 85.), Him + FVector(0., 0., 32.), ECC_Visibility, Sight)) Hero->WitnessedByPolice();
+        }
+    if (Level <= 0)
+    {
+        const APalmVehicle* Old = nullptr;
+        bool bTruck = false;
+        for (TActorIterator<APalmVehicle> It(&World); It; ++It) if (It->ModelId == TEXT("SwatTruck")) { if (It->IsHidden()) Old = *It; else bTruck = true; }
+        const FVector Home = Law::Homes[0] + FVector(0., 0., Old ? double(Old->GroundOffset) : 0.);
+        if (Old && !bTruck && FVector::Dist2D(Home, Him) > 3000. && !Seen(World, View, *Old, Home, 0.f, Query)
+            && !World.OverlapBlockingTestByChannel(Home + FVector(0., 0., 12.), FQuat::Identity, ECC_Pawn, FCollisionShape::MakeBox(Old->Hull->GetUnscaledBoxExtent()), Query))
+        {
+
+            const double Began = FPlatformTime::Seconds();
+            FActorSpawnParameters Params;
+            Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+            APalmVehicle* V = World.SpawnActor<APalmVehicle>(APalmVehicle::StaticClass(), Law::Homes[0], FRotator::ZeroRotator, Params);
+            if (V && !V->Configure(TEXT("SwatTruck"))) { V->Destroy(); V = nullptr; }
+            if (V) V->SetActorLocation(Law::Homes[0] + FVector(0., 0., double(V->GroundOffset)));
+            UE_LOG(LogTemp, Display, TEXT("PALM_LAW new truck unit=%s at (%.0f,%.0f) ms=%.1f t=%.3f"), *GetNameSafe(V), Home.X, Home.Y, (FPlatformTime::Seconds() - Began) * 1000., Now);
+        }
+    }
+    Officers(World, PC, Pawn, Level, Now);
+}
+
+void FPalmPoliceNear::Officers(UWorld& World, const APlayerController& PC, const APawn& Pawn, int32 Level, double Now)
+{
+    struct FMan { TWeakObjectPtr<APalmPed> Man; FVector At; FRotator Turn; };
+    static TArray<FMan> Moved;
+    static double StoodSince = -1.;
+    static TWeakObjectPtr<UWorld> Known;
+    if (Known.Get() != &World) { Known = &World; Moved.Reset(); StoodSince = -1.; }
+    if (Level < 2 && Moved.Num() == 0) { StoodSince = -1.; return; }
+    const FView View = FView::Of(PC);
+    if (!View.bOk) return;
+    const FVector Him = Pawn.GetActorLocation();
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(PalmLawMan), false);
+    Query.AddIgnoredActor(&Pawn);
+    if (const APalmController* Palm = Cast<APalmController>(&PC)) { if (const AGulfCharacter* Hero = Palm->GetHero()) Query.AddIgnoredActor(Hero); }
+
+    const auto SeesMan = [&](const FVector& P, const APalmPed* Man)
+    {
+        const FVector To = (P - View.Loc).GetSafeNormal2D(), Side(-To.Y, To.X, 0.);
+        FCollisionQueryParams Mine = Query;
+        Mine.AddIgnoredActor(Man);
+        FCollisionObjectQueryParams What(ECC_WorldStatic);
+        What.AddObjectTypesToQuery(ECC_Pawn);
+        for (double Z : {-80., 0., 90.}) for (double S : {-40., 0., 40.})
+        {
+            const FVector Point = P + Side * S + FVector(0., 0., Z);
+            if (!View.InPicture(Point)) continue;
+            FHitResult Hit;
+            if (!World.LineTraceSingleByObjectType(Hit, View.Loc, Point, What, Mine) || Hit.Distance <= 250.f || double(Hit.Distance) > FVector::Dist(View.Loc, Point) - 30.) return true;
+        }
+        return false;
+    };
+    const APalmVehicle* HisCar = Cast<APalmVehicle>(&Pawn);
+
+    if (Level <= 0 || (HisCar && HisCar->Road.Velocity.Size2D() > 300.))
+    {
+        StoodSince = -1.;
+        for (int32 I = Moved.Num() - 1; I >= 0; --I)
+        {
+            APalmPed* Man = Moved[I].Man.Get();
+            if (Man && (!Man->IsAvailable() || SeesMan(Man->GetActorLocation(), Man) || SeesMan(Moved[I].At, Man))) continue;
+            if (Man) Man->SetActorLocationAndRotation(Moved[I].At, Moved[I].Turn, false, nullptr, ETeleportType::TeleportPhysics);
+            Moved.RemoveAt(I);
+        }
+        return;
+    }
+    TArray<APalmVehicle*, TInlineAllocator<2>> By;
+    for (APalmVehicle* U : {GPalmPoliceSwatUnit.Get(), Law::GCar.Get()})
+        if (U && U->bResponding && !U->IsHidden() && FMath::Abs(U->Speed) < 60.f && FVector::Dist2D(U->GetActorLocation(), Him) < 6000.) By.Add(U);
+    if (Level < 2 || By.Num() == 0) { StoodSince = -1.; return; }
+    if (StoodSince < 0.) StoodSince = Now;
+    if (Now - StoodSince < 1.) return;
+    for (TActorIterator<APalmPed> It(&World); It; ++It)
+    {
+        APalmPed* Man = *It;
+        if (!Man->IsOfficer() || !Man->IsAvailable() || Man->IsHidden() || (Man->GetRole() == EPalmRole::Swat && Level < 4)) continue;
+        const FVector From = Man->GetActorLocation();
+        if (FVector::Dist2D(From, Him) < 4500. || SeesMan(From, Man)) continue;
+        const UCapsuleComponent* Body = Man->GetCapsuleComponent();
+        const float Radius = Body->GetScaledCapsuleRadius(), Half = Body->GetScaledCapsuleHalfHeight();
+        const auto Put = [&](FVector P, const TCHAR* Where)
+        {
+            FHitResult Floor, Way;
+            P.Z = By[0]->GetActorLocation().Z;
+            if (!By[0]->Surface(P, Floor) || FMath::Abs(Floor.ImpactPoint.Z - (By[0]->GetActorLocation().Z - double(By[0]->GroundOffset))) > 60.) return false;
+            P.Z = Floor.ImpactPoint.Z + double(Half) + 4.;
+            if (SeesMan(P, Man)) return false;
+            FCollisionQueryParams Mine = Query;
+            Mine.AddIgnoredActor(Man);
+            if (World.OverlapBlockingTestByChannel(P, FQuat::Identity, ECC_Pawn, FCollisionShape::MakeCapsule(Radius + 6.f, Half), Mine)) return false;
+
+            const FVector To = FVector(Him.X, Him.Y, P.Z), Dir = (To - P).GetSafeNormal2D();
+            if (World.SweepSingleByChannel(Way, P + FVector(0., 0., 20.), To + FVector(0., 0., 20.), FQuat::Identity, ECC_Pawn, FCollisionShape::MakeCapsule(Radius, Half - 20.f), Mine)
+                && !Cast<APalmVehicle>(Way.GetActor()) && FVector::DotProduct(Way.ImpactNormal, Dir) < -.93 && FVector::Dist2D(Way.ImpactPoint, To) > 200.) return false;
+            if (!Moved.ContainsByPredicate([Man](const FMan& X) { return X.Man.Get() == Man; })) Moved.Add({Man, From, Man->GetActorRotation()});
+            Man->GetCharacterMovement()->StopMovementImmediately();
+            Man->SetActorLocationAndRotation(P, FRotator(0., Dir.Rotation().Yaw, 0.), false, nullptr, ETeleportType::TeleportPhysics);
+            UE_LOG(LogTemp, Display, TEXT("PALM_LAW officer=%d %s from (%.0f,%.0f) to (%.0f,%.0f) dist %.0f him (%.0f,%.0f) t=%.3f"), Man->GetRosterIndex(), Where, From.X, From.Y, P.X, P.Y, FVector::Dist2D(P, Him), Him.X, Him.Y, Now);
+            return true;
+        };
+        bool bPut = false;
+        for (APalmVehicle* U : By)
+        {
+            const FVector At = U->GetActorLocation(), F = U->GetActorForwardVector().GetSafeNormal2D(), R(-F.Y, F.X, 0.);
+            const double L = U->Dimensions.X * .5, W = U->Dimensions.Y * .5;
+            for (double Back : {-L + 60., -L - 70., -L * .4, -L - 300., -L - 700., -L - 1200., -L - 1800.}) for (double S : {W + 50., -W - 50., W * .4, -W * .4})
+            {
+                if (bPut || (FMath::Abs(S) < W && Back > -L - 60.)) continue;
+                bPut = Put(At + F * Back + R * S, TEXT("behind the unit"));
+            }
+        }
+        if (bPut || Now - StoodSince < 3.) continue;
+
+        double Along = 0., Side = 0.;
+        const int32 Own = ClipPolice::NearestLane(Him, 3000., 2600., nullptr, Along, Side);
+        if (Own < 0) continue;
+        for (double Aside : {Side, 0., Side * .5}) for (double D : {3000., -3000., 3500., -3500., 4000., -4000., 4400., -4400.})
+            if (!bPut) bPut = Put(ClipPolice::LanePoint(Own, Along + D, Aside, 0.), TEXT("up the street"));
+    }
+}
+
+namespace PalmLaw { FVector Way(const APalmPed& Man, const FVector& Goal); }
+FVector PalmLaw::Way(const APalmPed& Man, const FVector& Goal)
+{
+    const UWorld* World = Man.GetWorld();
+    if (!World || !Law::On()) return Goal;
+    const APlayerController* PC = World->GetFirstPlayerController();
+    const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
+    const FVector P = Man.GetActorLocation();
+    const double R = Man.GetCapsuleComponent()->GetScaledCapsuleRadius(), Half = Man.GetCapsuleComponent()->GetScaledCapsuleHalfHeight(), Length = FVector::Dist2D(P, Goal);
+
+    const auto Enters = [](const FVector2D& A, const FVector2D& B, const FVector2D& Box)
+    {
+        double In = 0., Out = 1.;
+        for (int32 K = 0; K < 2; ++K)
+        {
+            const double D = B[K] - A[K];
+            if (FMath::Abs(D) < 1.e-6) { if (FMath::Abs(A[K]) >= Box[K]) return -1.; continue; }
+            const double T0 = (-Box[K] - A[K]) / D, T1 = (Box[K] - A[K]) / D;
+            In = FMath::Max(In, FMath::Min(T0, T1)); Out = FMath::Min(Out, FMath::Max(T0, T1));
+        }
+        return In < Out ? In : -1.;
+    };
+    const APalmVehicle* Before = nullptr;
+    double First = 900.;
+    FVector2D A, B, Box;
+    for (TActorIterator<APalmVehicle> It(World); It; ++It)
+    {
+        const APalmVehicle& W = **It;
+        const UBoxComponent* Hull = Cast<UBoxComponent>(W.GetRootComponent());
+        const FVector To = P - W.GetActorLocation();
+        if (&W == Pawn || !Hull || W.GetVehicleKind() != EPalmVehicleKind::Car || W.IsHidden() || W.GetSpeedKmh() > 3.6f || To.SizeSquared2D() > 1500. * 1500. || FMath::Abs(To.Z) > 250.) continue;
+        const FVector F = W.GetActorForwardVector().GetSafeNormal2D(), Side(-F.Y, F.X, 0.), Its = Hull->GetUnscaledBoxExtent(), There = Goal - W.GetActorLocation();
+        const FVector2D A1(FVector::DotProduct(To, F), FVector::DotProduct(To, Side)), B1(FVector::DotProduct(There, F), FVector::DotProduct(There, Side)), Box1(Its.X, Its.Y);
+        const double At = Enters(A1, B1, Box1 + FVector2D(R - 6., R - 6.));
+        if (FMath::Abs(B1.X) < Box1.X + R - 6. && FMath::Abs(B1.Y) < Box1.Y + R - 6.) continue;
+        if (At >= 0. && At * Length < First) { First = At * Length; Before = &W; A = A1; B = B1; Box = Box1; }
+    }
+    if (!Before) return Goal;
+    const FVector F = Before->GetActorForwardVector().GetSafeNormal2D(), Side(-F.Y, F.X, 0.);
+    FVector2D Thin = Box + FVector2D(R - 6., R - 6.);
+    const FVector2D Wide = Box + FVector2D(R + 28., R + 28.), In(Thin.X - FMath::Abs(A.X), Thin.Y - FMath::Abs(A.Y));
+    if (In.X > 0. && In.Y > 0.) { if (In.X < In.Y) Thin.X -= In.X + 1.; else Thin.Y -= In.Y + 1.; }
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(PalmLawWay), false, &Man);
+    if (Pawn) Query.AddIgnoredActor(Pawn);
+    double Best = 1.e9;
+    FVector Out = Goal;
+    for (int32 K = 0; K < 4; ++K)
+    {
+        const FVector2D C(K & 1 ? Wide.X : -Wide.X, K & 2 ? Wide.Y : -Wide.Y), D = C - A;
+        if (D.Size() < 45. || Enters(A, C, Thin) >= 0.) continue;
+        const double Rest = Enters(C, B, Thin) < 0. ? (B - C).Size()
+            : FMath::Min(2. * Wide.X + (B - FVector2D(-C.X, C.Y)).Size(), 2. * Wide.Y + (B - FVector2D(C.X, -C.Y)).Size());
+        if (D.Size() + Rest >= Best) continue;
+        const FVector Corner = Before->GetActorLocation() + F * C.X + Side * C.Y, Up(0., 0., 20.);
+        FHitResult Hit;
+        if (World->SweepSingleByChannel(Hit, P + Up, FVector(Corner.X, Corner.Y, P.Z) + Up, FQuat::Identity, ECC_Pawn, FCollisionShape::MakeCapsule(float(R) - 4.f, float(Half) - 20.f), Query) && !Hit.bStartPenetrating
+            && !Cast<ACharacter>(Hit.GetActor())) continue;
+        Best = D.Size() + Rest;
+        Out = FVector(Corner.X, Corner.Y, Goal.Z) + (F * D.X + Side * D.Y).GetSafeNormal2D() * 130.;
+    }
+    return Out;
+}
+
+bool FPalmPoliceNear::ClipOn(const UObject* WorldContext)
+{
+    return ClipPolice::Asked() && WorldContext && PalmMap::Of(WorldContext).bLanes;
+}
+
+void FPalmPoliceNear::ClipFleet(UWorld* World, TFunctionRef<APalmVehicle*(const TCHAR* Id, float X, float Y, float Base, float Heading)> Make)
+{
+    if (!World || !ClipPolice::On(World)) return;
+    APalmVehicle* Truck = Make(TEXT("SwatTruck"), -5138.5f, -5466.f, -17.6f, 0.f);
+    APalmVehicle* Car = Make(TEXT("PoliceCruiser"), -6513.5f, -5472.f, -17.6f, 0.f);
+    UE_LOG(LogTemp, Display, TEXT("PALM_CLIPPOLICE fleet truck=%d at (-5139,-5466) cruiser=%d at (-6514,-5472): parked, no patrol unit until his level rises"), Truck ? 1 : 0, Car ? 1 : 0);
+}
+
+bool FPalmPoliceNear::ClipNext(APalmVehicle& V, FVector& Next)
+{
+    UWorld* World = V.GetWorld();
+    if (!ClipPolice::On(World)) return false;
+    const APlayerController* PC = World->GetFirstPlayerController();
+    const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
+    const FVector Here = V.GetActorLocation();
+    const FVector Him = (Pawn && Pawn != &V) ? Pawn->GetActorLocation() : V.PoliceTarget;
+    const APalmVehicle* His = Cast<APalmVehicle>(Pawn);
+    if (His && His != &V && His->Driver && His->IsRoadVehicle())
+    {
+        Next = ClipPolice::OnCarriageway(His->GetActorLocation()); Next.Z = Here.Z;
+        return true;
+    }
+    const FVector Fwd = V.GetActorForwardVector();
+    const FVector2D Heading(Fwd.X, Fwd.Y);
+    double Along = 0., Side = 0.;
+    int32 I = ClipPolice::NearestLane(Here, 700., 2600., &Heading, Along, Side);
+    if (I < 0) I = ClipPolice::NearestLane(Here, 2500., 2600., nullptr, Along, Side);
+    if (I < 0) { Next = Him; Next.Z = Here.Z; return true; }
+    const ClipPolice::FLaneCm L = ClipPolice::Lane(I);
+    const double HimAlong = FVector2D::DotProduct(FVector2D(Him.X - L.A.X, Him.Y - L.A.Y), L.Dir);
+    const double Ahead = HimAlong - Along;
+    if (Ahead <= 0.) { Next = Here; return true; }
+    Next = ClipPolice::LanePoint(I, Along + FMath::Min(Ahead, 1500.), 0., Here.Z);
+    return true;
+}
+
+float FPalmPoliceNear::ClipPathClear(APalmVehicle& V, float Want, bool bCars)
+{
+    UWorld* World = V.GetWorld();
+    if (!ClipPolice::GLive || !World || Want <= 0.f) return Want;
+    const APlayerController* PC = World->GetFirstPlayerController();
+    const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
+    const APalmController* PalmPC = Cast<APalmController>(PC);
+    const AGulfCharacter* Hero = PalmPC ? PalmPC->GetHero() : nullptr;
+    const FVector Here = V.GetActorLocation(), Fwd = V.GetActorForwardVector().GetSafeNormal2D(), Right(-Fwd.Y, Fwd.X, 0.);
+    const FVector Mine = V.Hull->GetUnscaledBoxExtent();
+    const float Pace = FMath::Max(0.f, V.Speed), Brake = FMath::Max(V.Road.BrakeDeceleration, 600.f) * .8f;
+    const float Reach = Pace * Pace / (2.f * Brake) + Pace * .3f + 900.f;
+    float Out = Want;
+    const AActor* What = nullptr;
+    for (TActorIterator<ACharacter> It(World); It; ++It)
+    {
+        const ACharacter& Man = **It;
+        if (&Man == Pawn || &Man == Hero || Man.IsHidden()) continue;
+        const FVector To = Man.GetActorLocation() - Here;
+        if (FMath::Abs(To.Z) > 250.) continue;
+        const float Ahead = float(FVector::DotProduct(To, Fwd)) - float(Mine.X), Side = float(FVector::DotProduct(To, Right));
+        if (Ahead <= -60.f || Ahead > Reach) continue;
+        const float Secs = FMath::Min(Ahead / FMath::Max(Pace, 300.f), 1.6f);
+        const float SideThen = Side + float(FVector::DotProduct(Man.GetVelocity(), Right)) * Secs;
+        const float Wide = float(Mine.Y) + 80.f;
+        if (Side * SideThen > 0.f && FMath::Min(FMath::Abs(Side), FMath::Abs(SideThen)) > Wide) continue;
+        float Limit = FMath::Sqrt(2.f * Brake * FMath::Max(0.f, Ahead - 300.f));
+        if (Ahead > 120.f || FMath::Abs(Side) > float(Mine.Y) + 20.f) Limit = FMath::Max(Limit, 110.f);
+        if (Limit < Out) { Out = Limit; What = &Man; }
+    }
+    const APalmVehicle* SlowCar = nullptr;
+    const float OutMen = Out;
+    if (bCars)
+    for (TActorIterator<APalmVehicle> It(World); It; ++It)
+    {
+        const APalmVehicle& W = **It;
+
+        const bool bOwnTruck = &W == GPalmPoliceSwatUnit.Get();
+        if (&W == &V || &W == Pawn || W.Kind != EPalmVehicleKind::Car || (W.IsHidden() && !Wreck(W)) || (bOwnTruck && !Law::On())) continue;
+        if (GPalmPoliceSwatPasses.Get() == &W && Swat(V)) continue;
+        const FVector To = W.GetActorLocation() - Here;
+        const FVector Its = W.Hull->GetUnscaledBoxExtent();
+        const float Ahead = float(FVector::DotProduct(To, Fwd)), Side = float(FVector::DotProduct(To, Right)), Room = Ahead - float(Mine.X + Its.X);
+
+        if (Ahead <= 0.f || Room < -120.f || Room > Reach) continue;
+
+        const float SideThen = FMath::Abs(Side) < 1200.f ? Side + float(FVector::DotProduct(W.Road.Velocity, Right)) * 1.f : Side;
+        const float Askew = FMath::Abs(float(FVector::DotProduct(W.GetActorForwardVector().GetSafeNormal2D(), Right)));
+        const float Wide = float(Mine.Y) + float(Its.Y) * FMath::Sqrt(FMath::Max(0.f, 1.f - Askew * Askew)) + float(Its.X) * Askew + 30.f;
+        if (Side * SideThen > 0.f && FMath::Min(FMath::Abs(Side), FMath::Abs(SideThen)) > Wide) continue;
+
+        const float ItsPace = FMath::Max(0.f, float(FVector::DotProduct(W.Road.Velocity, Fwd)));
+        const float Limit = FMath::Sqrt(ItsPace * ItsPace + 2.f * Brake * FMath::Max(0.f, Room - 600.f));
+        if (Limit < Out) { Out = Limit; What = &W; SlowCar = FMath::Abs(Side) <= Wide && !bOwnTruck ? &W : nullptr; }
+    }
+
+    if (bCars && !Swat(V))
+    {
+        static TWeakObjectPtr<const APalmVehicle> Passing;
+        static TWeakObjectPtr<const APalmVehicle> PassingBy;
+        if (PassingBy.Get() != &V) { PassingBy = &V; Passing = nullptr; }
+        const APalmVehicle* Round = Passing.Get();
+        if (Round)
+        {
+            const float Ahead = float(FVector::DotProduct(Round->GetActorLocation() - Here, Fwd));
+            if ((Round->IsHidden() && !Wreck(*Round)) || Ahead < -float(Mine.X + Round->Hull->GetUnscaledBoxExtent().X + 200.) || Ahead > 4500.f) { Passing = nullptr; Round = nullptr; }
+        }
+        if (!Round && SlowCar && Out < Want - 150.f)
+        {
+
+            const float Room = float(FVector::DotProduct(SlowCar->GetActorLocation() - Here, Fwd)) - float(Mine.X + SlowCar->Hull->GetUnscaledBoxExtent().X);
+            const float ItsPace = float(FVector::DotProduct(SlowCar->Road.Velocity, Fwd));
+            const FVector2D Heading(Fwd.X, Fwd.Y);
+            double Along = 0., Side = 0.;
+            const int32 I = ClipPolice::NearestLane(Here, 700., 0., &Heading, Along, Side);
+            if (I >= 0 && (ClipPolice::Lane(I).Len - Along > 6000. || Wreck(*SlowCar)) && (Room >= Pace * 1.5f + 600.f || Pace <= ItsPace + 300.f)) Round = SlowCar;
+        }
+        if (Round)
+        {
+
+            FVector Way = Fwd, Beside = Right;
+            if (Law::On())
+            {
+                const FVector2D Heading(Fwd.X, Fwd.Y);
+                double LaneAlong = 0., LaneSide = 0.;
+                const int32 I = ClipPolice::NearestLane(Here, 700., 2600., &Heading, LaneAlong, LaneSide);
+                if (I >= 0) { const FVector2D D = ClipPolice::Lane(I).Dir; Way = FVector(D.X, D.Y, 0.); Beside = FVector(-D.Y, D.X, 0.); }
+            }
+            const FVector To = Round->GetActorLocation() - Here;
+            const FVector Its = Round->Hull->GetUnscaledBoxExtent();
+            const float Ahead = float(FVector::DotProduct(To, Way)), Side = float(FVector::DotProduct(To, Beside));
+            const float Line = Side - (float(Mine.Y + Its.Y) + 75.f);
+            bool bComes = false;
+            for (TActorIterator<APalmVehicle> It(World); It && !bComes; ++It)
+            {
+                const APalmVehicle& W = **It;
+                if (&W == &V || &W == Round || &W == Pawn || W.Kind != EPalmVehicleKind::Car || W.IsHidden()) continue;
+                const FVector ToW = W.GetActorLocation() - Here;
+                const float AheadW = float(FVector::DotProduct(ToW, Way)), OffW = float(FVector::DotProduct(ToW, Beside)) - Line;
+                bComes = AheadW > -700.f && AheadW < Ahead + 3500.f && FMath::Abs(OffW) < float(Mine.Y + W.Hull->GetUnscaledBoxExtent().Y) + 25.f
+                    && float(FVector::DotProduct(W.Road.Velocity, Way)) < FMath::Max(300.f, Pace - 200.f);
+            }
+            if (!bComes || Passing.Get() == Round)
+            {
+                Passing = Round;
+                const FVector Target = Here + Way * double(Wreck(*Round) ? FMath::Max(Ahead - float(Its.X), 400.f) : FMath::Max(Ahead + 700.f, 900.f)) + Beside * double(Line);
+                V.Steering = FMath::Clamp(FMath::FindDeltaAngleDegrees(V.GetActorRotation().Yaw, (Target - Here).Rotation().Yaw) / 42.f, -1.f, 1.f);
+                if (bComes) Out = FMath::Min(Out, FMath::Max(Pace - 300.f, 300.f));
+                else if (SlowCar == Round) Out = FMath::Min(OutMen, FMath::Max(Out, FMath::Min(Want, 300.f)));
+            }
+        }
+    }
+    if (What)
+    {
+        static double NextLine = 0.;
+        const double Now = World->GetTimeSeconds();
+        if (Now >= NextLine || Now < NextLine - 2.)
+        {
+            NextLine = Now + 1.;
+            UE_LOG(LogTemp, Display, TEXT("PALM_CLIPPOLICE path unit=%s id=%s at (%.0f,%.0f) own %.0f want %.0f > %.0f for=%s at (%.0f,%.0f) frame %llu t=%.3f"), *V.GetName(), *V.ModelId, Here.X, Here.Y, V.Speed, Want, Out,
+                *What->GetName(), What->GetActorLocation().X, What->GetActorLocation().Y, (unsigned long long)GFrameCounter, Now);
+        }
+    }
+    return Out;
+}
+
+void FPalmPoliceNear::Follow(APalmVehicle& V)
+{
+    const APalmController* PC = Cast<APalmController>(V.GetWorld()->GetFirstPlayerController());
+    const AGulfCharacter* Hero = PC ? PC->GetHero() : nullptr;
+    const APalmVehicle* His = PC ? Cast<APalmVehicle>(PC->GetPawn()) : nullptr;
+    if (!Hero || !His || His == &V || !His->Driver || !His->IsRoadVehicle() || Hero->IsDead() || Hero->IsSearching() || Hero->GetWantedLevel() < 2) return;
+    V.PoliceTarget = His->GetActorLocation();
+}
+
+float FPalmPoliceNear::Pursuit(APalmVehicle& V, const FVector& Next, float Turn, float Old, float Dt)
+{
+    const UWorld* World = V.GetWorld();
+    const APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+    const APalmVehicle* His = PC ? Cast<APalmVehicle>(PC->GetPawn()) : nullptr;
+
+    const APalmVehicle* TruckBefore = GPalmPoliceSwat != 0 ? GPalmPoliceSwatUnit.Get() : nullptr;
+    const APawn* HisPawn = PC ? PC->GetPawn() : nullptr;
+    if (TruckBefore == &V || !HisPawn || (TruckBefore && !TruckBefore->bResponding)) TruckBefore = nullptr;
+    const auto BehindTruck = [&V, TruckBefore, HisPawn](float Wanted)
+    {
+        if (!TruckBefore) return Wanted;
+        const FVector HimAt = HisPawn->GetActorLocation();
+        const float Mine = float(FVector::Dist2D(V.GetActorLocation(), HimAt)), Its = float(FVector::Dist2D(TruckBefore->GetActorLocation(), HimAt));
+        return FMath::Min(Wanted, FMath::Max(0.f, FMath::Abs(TruckBefore->Speed) + (Mine - Its - 1100.f) * .9f));
+    };
+    if (!His || His == &V || !His->Driver || !His->IsRoadVehicle()) return ClipPathClear(V, BehindTruck(Old), !Swat(V));
+    const FVector Here = V.GetActorLocation(), There = His->GetActorLocation();
+
+    const bool bSwat = Swat(V);
+    const float HoldMin = bSwat ? GPalmPoliceSwatHoldMin : GSet.HoldMin, HoldMax = bSwat ? GPalmPoliceSwatHoldMax : GSet.HoldMax;
+    const float Top = FMath::Min(bSwat ? GPalmPoliceSwatTop : GSet.Top, V.Road.TopSpeed);
+    const float TurnShare = FMath::Clamp(1.f - FMath::Abs(Turn) / 110.f, .14f, 1.f);
+    const float ToNext = float(FVector::Dist2D(Next, Here));
+    const float Gap = float(FVector::Dist2D(There, Here));
+    const bool bLastLeg = FVector::DistSquared2D(Next, There) < FMath::Square(700.);
+    float Want = FMath::Min(Top, ToNext * .82f);
+    float HisPace = 0.f;
+    if (bLastLeg)
+    {
+
+        HisPace = float(FVector::DotProduct(His->Road.Velocity, V.GetActorForwardVector()));
+        Want = FMath::Clamp(HisPace + (Gap - (HoldMin + HoldMax) * .5f) * GSet.HoldGain, 0.f, Top);
+        if (Gap < HoldMin) Want = FMath::Min(Want, FMath::Max(0.f, HisPace - 400.f));
+    }
+    else Want = FMath::Min(Want, FMath::Sqrt(2.f * GSet.CornerBrake * ToNext + FMath::Square(330.f)));
+    Want *= TurnShare;
+
+    if (!bSwat && GPalmPoliceSwat != 0)
+    {
+        if (const APalmVehicle* Truck = GPalmPoliceSwatUnit.Get())
+        {
+            const FVector To = Truck->GetActorLocation() - Here, Fwd = V.GetActorForwardVector();
+            const float Ahead = float(FVector::DotProduct(To, Fwd)), Side = float(FVector::DotProduct(To, V.GetActorRightVector()));
+            const float Room = Ahead - float(V.Hull->GetUnscaledBoxExtent().X + Truck->Hull->GetUnscaledBoxExtent().X);
+            if (Ahead > 0.f && Room < 2200.f && FMath::Abs(Side) < 300.f) Want = FMath::Min(Want, FMath::Max(0.f, float(FVector::DotProduct(Truck->Road.Velocity, Fwd)) + (Room - 500.f) * .9f));
+        }
+    }
+
+    static TSet<TWeakObjectPtr<const APalmVehicle>> Turning;
+    const bool bAlone = Law::On() && !bSwat && !GPalmPoliceSwatUnit.IsValid();
+    bool bOnTrack = false, bGoesFirst = false;
+    if (TruckBefore || bAlone)
+    {
+        FVector OnTrack;
+        float Path = 0.f, Bend = -1.f;
+        if (SwatOnTrail(Here, *His, GPalmSwatTrailAt[1], FMath::Clamp(FMath::Abs(V.Speed) * .55f, 600.f, 1300.f), OnTrack, Path, Bend, FMath::Abs(V.Speed)))
+        {
+            bOnTrack = true;
+            OnTrack = SwatOnCarriageway(OnTrack);
+
+            const bool bBehindIt = Law::On() && (Turning.Contains(&V) || FMath::Abs(FMath::FindDeltaAngleDegrees(V.GetActorRotation().Yaw, (OnTrack - Here).Rotation().Yaw)) > 75.);
+
+            if (!bBehindIt)
+            {
+                const FVector CarFwd = V.GetActorForwardVector(), CarRight = V.GetActorRightVector();
+                float ManAhead = 1400.f, ManSide = 0.f;
+                bool bMan = false;
+                for (TActorIterator<ACharacter> It(V.GetWorld()); It; ++It)
+                {
+                    if (*It == HisPawn || It->IsHidden()) continue;
+                    const FVector To = It->GetActorLocation() - Here;
+                    const float Ahead = float(FVector::DotProduct(To, CarFwd)), Side = float(FVector::DotProduct(To, CarRight));
+                    if (Ahead > 150.f && Ahead < ManAhead && FMath::Abs(Side) < 190.f) { ManAhead = Ahead; ManSide = Side; bMan = true; }
+                }
+                if (bMan) OnTrack = Here + CarFwd * double(FMath::Max(ManAhead + 300.f, 700.f)) + CarRight * double(ManSide >= 0.f ? ManSide - 270.f : ManSide + 270.f);
+            }
+            const float MyTurn = FMath::FindDeltaAngleDegrees(V.GetActorRotation().Yaw, (OnTrack - Here).Rotation().Yaw);
+            V.Steering = FMath::Clamp(MyTurn / 42.f, -1.f, 1.f);
+            const float HisNow = float(His->Road.Velocity.Size2D());
+            const bool bFirst = bAlone || (Law::On() && GPalmSwatTruckPath > Path);
+            Want = FMath::Clamp(HisNow + (Path - (bFirst ? (HoldMin + HoldMax) * .5f : GPalmSwatTruckPath + 1300.f)) * .9f, 0.f, Top);
+            if (bFirst && Path < HoldMin) Want = FMath::Min(Want, FMath::Max(0.f, HisNow - 400.f));
+            bGoesFirst = bFirst;
+            if (Bend >= 0.f) Want = FMath::Min(Want, FMath::Max(Bend, 450.f) * 1.08f + 80.f);
+            Want *= FMath::Clamp(1.f - FMath::Abs(MyTurn) / 110.f, .3f, 1.f);
+            if (Law::On() && (FMath::Abs(MyTurn) > 75.f || Turning.Contains(&V))) { bOnTrack = false; Turn = MyTurn; }
+        }
+    }
+    bool bPivot = Turning.Contains(&V);
+    if (bPivot && bOnTrack) { bPivot = false; Turning.Remove(&V); }
+    if (!bPivot && !bSwat && !bOnTrack && FMath::Abs(Turn) > 75.f && FMath::Abs(V.Speed) < 900.f && Gap > 600.f) { bPivot = true; Turning.Add(&V); }
+    if (bPivot && (FMath::Abs(Turn) < 8.f || Gap <= 450.f)) { bPivot = false; Turning.Remove(&V); }
+    if (bPivot && Dt > 0.f)
+    {
+        const float Step = FMath::Sign(Turn) * FMath::Min(FMath::Abs(Turn), GSet.PivotRate * Dt);
+        V.AddActorWorldRotation(FRotator(0., double(Step), 0.), false, nullptr, ETeleportType::TeleportPhysics);
+        V.Road.Velocity = V.Road.Velocity.RotateAngleAxis(double(Step), FVector::UpVector);
+        Want = FMath::Min(Want, 150.f);
+    }
+    static double NextLine = 0.;
+    const double Now = World->GetTimeSeconds();
+    if (!bSwat && (Now >= NextLine || Now < NextLine - 2.))
+    {
+        NextLine = Now + 1.;
+        UE_LOG(LogTemp, Display, TEXT("PALM_POLICENEAR chase unit=%s gap %.0f his %.0f own %.0f want %.0f old %.0f leg=%s turn %.0f pivot=%d frame %llu t=%.3f"),
+            *V.GetName(), Gap, float(His->Road.Velocity.Size2D()), V.Speed, Want, Old, bOnTrack ? TEXT("track") : bLastLeg ? TEXT("last") : TEXT("corner"), Turn, bPivot ? 1 : 0, (unsigned long long)GFrameCounter, Now);
+    }
+    return ClipPathClear(V, bSwat || bGoesFirst   ? Want : BehindTruck(Want), !bSwat);
+}
+
+bool FPalmPoliceNear::Swat(const APalmVehicle& V)
+{
+    return GPalmPoliceSwat != 0 && GPalmPoliceSwatUnit.Get() == &V;
+}
+
+void FPalmPoliceNear::SwatNext(APalmVehicle& V, FVector& Next)
+{
+    UWorld* World = V.GetWorld();
+    const APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+    const APalmVehicle* His = PC ? Cast<APalmVehicle>(PC->GetPawn()) : nullptr;
+    const FVector Here = V.GetActorLocation();
+    const bool bDrives = His && His != &V && His->Driver && His->IsRoadVehicle();
+    const APawn* HisPawn = PC ? PC->GetPawn() : nullptr;
+    const APalmController* PalmPC = Cast<APalmController>(PC);
+    const AGulfCharacter* HeroMan = PalmPC ? PalmPC->GetHero() : nullptr;
+
+    GPalmPoliceSwatWaitsFor = nullptr; GPalmPoliceSwatPasses = nullptr;
+    if (HisPawn && HisPawn != &V && World)
+    {
+        const FVector Fwd = V.GetActorForwardVector(), Right = V.GetActorRightVector();
+        const FVector Mine = V.Hull->GetUnscaledBoxExtent();
+        static TWeakObjectPtr<const AActor> Passing;
+        const AActor* Slow = nullptr;
+        const APalmVehicle* SlowCar = nullptr;
+        float SlowAhead = 1.e9f, SlowSide = 0.f;
+        FVector SlowAt = FVector::ZeroVector, SlowBox = FVector::ZeroVector;
+
+        const bool bTrackKnown = bDrives && GPalmSwatTrailOf.Get() == His && GPalmSwatTrail.Num() >= 3;
+        const float ToHim = float(FVector::Dist2D(HisPawn->GetActorLocation(), Here));
+        const auto OnHisTrack = [&](const FVector& At, float Wide)
+        {
+            const int32 From = FMath::Clamp(GPalmSwatTrailAt[0], 0, GPalmSwatTrail.Num() - 1), To = FMath::Min(GPalmSwatTrail.Num() - 1, From + 26);
+            for (int32 I = From; I <= To; ++I) { if (FVector::DistSquared2D(GPalmSwatTrail[I].At, At) < FMath::Square(double(Wide) + 60.)) return true; }
+            return false;
+        };
+        const auto Consider = [&](const AActor& A, const FVector& At, const FVector& Its, float PaceAlong, const APalmVehicle* Car)
+        {
+            const FVector To = At - Here;
+            const float Ahead = float(FVector::DotProduct(To, Fwd)), Side = float(FVector::DotProduct(To, Right));
+            const float Long = float(Mine.X + Its.X), Wide = float(Mine.Y + Its.Y);
+            const bool bBeside = Passing.Get() == &A && Ahead < Long + 100.f;
+            if (Passing.Get() != &A && Ahead <= 0.f) return;
+            if (Passing.Get() != &A && (Ahead > ToHim - 150.f || (bTrackKnown && !OnHisTrack(At, Wide)))) return;
+            if (Ahead < -(Long + 150.f) || Ahead > 2200.f || FMath::Abs(Side) > Wide + (bBeside ? 160.f : 25.f)) return;
+            if (PaceAlong > FMath::Max(V.Speed - 150.f, 500.f) && !bBeside) return;
+            if (Ahead < SlowAhead) { SlowAhead = Ahead; Slow = &A; SlowCar = Car; SlowAt = At; SlowBox = Its; SlowSide = Side; }
+        };
+
+        static TWeakObjectPtr<const APalmVehicle> SlowUnit;
+        static double SlowUnitSince = 0.;
+        const double Clock = World->GetTimeSeconds();
+        const bool bHeGetsAway = FVector::DistSquared2D(HisPawn->GetActorLocation(), Here) > FMath::Square(double(GPalmPoliceSwatHoldMax));
+        for (TActorIterator<APalmVehicle> It(World); It; ++It)
+        {
+            const APalmVehicle& W = **It;
+            if (&W == &V || &W == His || W.Kind != EPalmVehicleKind::Car || (W.IsHidden() && !Wreck(W)  )) continue;
+            if (W.bPatrolUnit)
+            {
+                if (FMath::Abs(W.Speed) >= 600.f) { if (SlowUnit.Get() == &W) SlowUnit = nullptr; if (Passing.Get() != &W) continue; }
+                else if (SlowUnit.Get() != &W) { SlowUnit = &W; SlowUnitSince = Clock; if (Passing.Get() != &W) continue; }
+                else if (Clock - SlowUnitSince < (bHeGetsAway ? .3 : 1.) && Passing.Get() != &W) continue;
+            }
+            Consider(W, W.GetActorLocation(), W.Hull->GetUnscaledBoxExtent(), float(FVector::DotProduct(W.Road.Velocity, Fwd)), &W);
+        }
+
+        for (TActorIterator<ACharacter> It(World); It; ++It)
+        {
+            const ACharacter& Man = **It;
+            if (&Man == HisPawn || &Man == HeroMan) continue;
+            if (Man.IsHidden() || FVector::DistSquared2D(Man.GetActorLocation(), Here) > FMath::Square(2600.)) continue;
+            Consider(Man, Man.GetActorLocation(), FVector(45., 45., 90.), float(FVector::DotProduct(Man.GetVelocity(), Fwd)), nullptr);
+        }
+        Passing = Slow;
+        if (Slow)
+        {
+            const float Aside = float(Mine.Y + SlowBox.Y) + (SlowCar ? 75.f : 95.f);
+
+            float Way = (!SlowCar && SlowSide < -20.f) ? 1.f : -1.f;
+            if (SlowCar)
+            {
+                double Axis = 0., Off = 1.e9;
+                const bool bAlongX = FMath::Abs(Fwd.X) >= FMath::Abs(Fwd.Y);
+                if (bAlongX) { for (double Y : Avenues) { if (FMath::Abs(Here.Y - Y) < Off) { Off = FMath::Abs(Here.Y - Y); Axis = Y; } } }
+                else { for (double X : Streets) { if (FMath::Abs(Here.X - X) < Off) { Off = FMath::Abs(Here.X - X); Axis = X; } } }
+                const FVector ByLeft = SlowAt - Right * double(Aside), ByRight = SlowAt + Right * double(Aside);
+                const double LeftOff = FMath::Abs((bAlongX ? ByLeft.Y : ByLeft.X) - Axis), RightOff = FMath::Abs((bAlongX ? ByRight.Y : ByRight.X) - Axis);
+                Way = (Off < 900. && RightOff + 40. < LeftOff) ? 1.f : -1.f;
+            }
+            const FVector Beside = SlowAt + Right * double(Way * Aside);
+            bool bComes = false;
+            for (TActorIterator<APalmVehicle> It(World); It && !bComes && SlowCar; ++It)
+            {
+                const APalmVehicle& W = **It;
+                if (&W == &V || &W == His || &W == SlowCar || W.Kind != EPalmVehicleKind::Car || W.IsHidden()) continue;
+                const FVector To = W.GetActorLocation() - Here;
+                const float Ahead = float(FVector::DotProduct(To, Fwd)), Off = float(FVector::DotProduct(W.GetActorLocation() - Beside, Right));
+                bComes = Ahead > 0.f && Ahead < SlowAhead + 3500.f && FMath::Abs(Off) < float(Mine.Y + W.Hull->GetUnscaledBoxExtent().Y) + 20.f
+                    && float(FVector::DotProduct(W.Road.Velocity, Fwd)) < 300.f;
+            }
+            if (bComes && SlowAhead > float(Mine.X + SlowBox.X) + 100.f) GPalmPoliceSwatWaitsFor = SlowCar;
+            else
+            {
+                GPalmPoliceSwatPasses = Slow;
+
+                Next = Here + Fwd * double(FMath::Max(SlowAhead + 700.f, 900.f)) + Right * FVector::DotProduct(Beside - Here, Right); Next.Z = Here.Z;
+                return;
+            }
+        }
+    }
+
+    if (bDrives)
+    {
+        FVector OnTrack;
+        float Path = 0.f, Bend = -1.f;
+        if (SwatOnTrail(Here, *His, GPalmSwatTrailAt[0], FMath::Clamp(FMath::Abs(V.Speed) * .55f, 650.f, 1300.f), OnTrack, Path, Bend, FMath::Abs(V.Speed)))
+        {
+            Next = SwatOnCarriageway(OnTrack); Next.Z = Here.Z;
+            GPalmSwatTruckPath = Path; GPalmSwatTruckBend = Bend; GPalmSwatTruckTrailFrame = GFrameCounter;
+
+            if (World && Bend < 0.f && GPalmPoliceSwatRoom == 1)
+            {
+                const int32 Crumbs = GPalmSwatTrail.Num();
+                const int32 A0 = FMath::Clamp(GPalmSwatTrailAt[0], 0, Crumbs - 1), A1 = FMath::Min(Crumbs - 1, A0 + 5);
+                FVector Along = (GPalmSwatTrail[A1].At - GPalmSwatTrail[A0].At).GetSafeNormal2D();
+                if (Along.IsNearlyZero()) Along = V.GetActorForwardVector().GetSafeNormal2D();
+                const bool bAlongX = FMath::Abs(Along.X) >= FMath::Abs(Along.Y);
+                const FVector StreetFwd = bAlongX ? FVector(Along.X >= 0. ? 1. : -1., 0., 0.) : FVector(0., Along.Y >= 0. ? 1. : -1., 0.);
+                const FVector StreetRight(-StreetFwd.Y, StreetFwd.X, 0.);
+                if (FMath::Abs(FVector::DotProduct(Along, StreetFwd)) > .94 && FVector::DotProduct(V.GetActorForwardVector(), StreetFwd) > .9)
+                {
+                    const FVector TruckBox = V.Hull->GetUnscaledBoxExtent();
+                    const float NextAhead = float(FVector::DotProduct(Next - Here, StreetFwd)), NextSide = float(FVector::DotProduct(Next - Here, StreetRight));
+                    float Keep = NextSide;
+                    bool bKeeps = false;
+                    for (TActorIterator<APalmVehicle> It(World); It; ++It)
+                    {
+                        const APalmVehicle& W = **It;
+                        if (&W == &V || &W == His || W.Kind != EPalmVehicleKind::Car || W.IsHidden() || W.bPatrolUnit) continue;
+                        if (float(FVector::DotProduct(W.Road.Velocity, StreetFwd)) < 150.f) continue;
+                        const FVector To = W.GetActorLocation() - Here;
+                        const float Ahead = float(FVector::DotProduct(To, StreetFwd)), Side = float(FVector::DotProduct(To, StreetRight));
+                        const FVector Its = W.Hull->GetUnscaledBoxExtent();
+                        const float Long = float(TruckBox.X + Its.X), Wide = float(TruckBox.Y + Its.Y);
+                        if (FMath::Abs(Side) < Wide - 30.f || FMath::Abs(Side) > Wide + 420.f) continue;
+                        const float Closing = FMath::Max(0.f, V.Speed - float(FVector::DotProduct(W.Road.Velocity, StreetFwd)));
+                        if (Ahead < -(Long + 200.f) || Ahead > Long + 250.f + Closing * .8f) continue;
+
+                        const float Room = FMath::Max(0.f, FMath::Abs(Side) - (Wide + 75.f));
+                        if (Side > 0.f) { if (Keep > Room) { Keep = Room; bKeeps = true; } }
+                        else if (Keep < -Room) { Keep = -Room; bKeeps = true; }
+                    }
+                    if (bKeeps)
+                    {
+                        Next = Here + StreetFwd * double(FMath::Max(NextAhead, 700.f)) + StreetRight * double(Keep); Next.Z = Here.Z;
+                        static double NextKeepLine = 0.;
+                        const double KeepNow = World->GetTimeSeconds();
+                        if (KeepNow >= NextKeepLine || KeepNow < NextKeepLine - 2.)
+                        {
+                            NextKeepLine = KeepNow + .5;
+                            UE_LOG(LogTemp, Display, TEXT("PALM_POLICESWAT keeps room at (%.0f,%.0f) track side %.0f kept %.0f own %.0f frame %llu t=%.3f"), Here.X, Here.Y, NextSide, Keep, V.Speed, (unsigned long long)GFrameCounter, KeepNow);
+                        }
+                    }
+                }
+            }
+
+            return;
+        }
+        GPalmSwatTruckPath = float(FVector::Dist2D(His->GetActorLocation(), Here));
+    }
+    if (ClipPolice::GLive) return;
+    if (bDrives && FVector::DistSquared2D(Next, His->GetActorLocation()) < FMath::Square(700.))
+    {
+
+        Next = His->GetActorLocation(); Next.Z = Here.Z;
+        double OffAvenue = 1.e9, OffStreet = 1.e9, AvenueY = 0., StreetX = 0.;
+        for (double Y : Avenues) { if (FMath::Abs(Next.Y - Y) < OffAvenue) { OffAvenue = FMath::Abs(Next.Y - Y); AvenueY = Y; } }
+        for (double X : Streets) { if (FMath::Abs(Next.X - X) < OffStreet) { OffStreet = FMath::Abs(Next.X - X); StreetX = X; } }
+        if (OffAvenue < 700. && OffAvenue <= OffStreet) Next.Y = FMath::Clamp(Next.Y, AvenueY - LaneOff, AvenueY + LaneOff);
+        else if (OffStreet < 700.) Next.X = FMath::Clamp(Next.X, StreetX - LaneOff, StreetX + LaneOff);
+        return;
+    }
+    const FVector D = Next - Here;
+    if (FMath::Abs(D.X) > (bDrives ? 1200. : 300.) && FMath::Abs(D.Y) < 500.)
+    {
+        for (double Y : Avenues) { if (FMath::Abs(Next.Y - Y) < 10.) { Next.Y = Y + (D.X > 0. ? LaneOff : -LaneOff); break; } }
+        if (!bDrives && FMath::Abs(D.X) > 1500.) Next.X = Here.X + FMath::Sign(D.X) * 1500.;
+    }
+    else if (FMath::Abs(D.Y) > 1200. && FMath::Abs(D.X) < 500.)
+    {
+        for (double X : Streets) { if (FMath::Abs(Next.X - X) < 10.) { Next.X = X + (D.Y > 0. ? -LaneOff : LaneOff); break; } }
+    }
+}
+
+float FPalmPoliceNear::SwatPace(APalmVehicle& V, const FVector& Next, float Turn, float Want)
+{
+    UWorld* World = V.GetWorld();
+    const APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+    const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
+    if (!Pawn) return Want;
+    const FVector Here = V.GetActorLocation(), Fwd = V.GetActorForwardVector(), Right = V.GetActorRightVector();
+    const APalmVehicle* His = Cast<APalmVehicle>(Pawn);
+    const bool bDrives = His && His != &V && His->Driver && His->IsRoadVehicle();
+    const float Gap = float(FVector::Dist2D(Pawn->GetActorLocation(), Here));
+    const float In = Want;
+    const float Angle0 = FMath::Abs(Turn);
+
+    if (!bDrives)
+    {
+        const float Foot = FMath::Max(0.f, FMath::Max(0.f, float(FVector::DotProduct(Pawn->GetVelocity(), Fwd))) + (Gap - GPalmPoliceSwatStand) * .82f);
+        Want = (Gap > 2500.f && Angle0 < 12.f) ? FMath::Min(Foot, 2200.f) : FMath::Min(Want, Foot);
+    }
+
+    const bool bTrack = bDrives && GPalmSwatTruckTrailFrame == GFrameCounter;
+    if (bTrack)
+    {
+        const float HisNow = float(His->Road.Velocity.Size2D());
+        Want = FMath::Clamp(HisNow + (GPalmSwatTruckPath - (GPalmPoliceSwatHoldMin + GPalmPoliceSwatHoldMax) * .5f) * .9f, 0.f, V.Road.TopSpeed);
+        if (GPalmSwatTruckPath < GPalmPoliceSwatHoldMin) Want = FMath::Min(Want, FMath::Max(0.f, HisNow - 400.f));
+
+        if (GPalmSwatTruckBend >= 0.f) Want = FMath::Min(Want, FMath::Max(GPalmSwatTruckBend, 450.f) * 1.08f + 80.f);
+    }
+    const float Angle = FMath::Abs(Turn);
+    if (Angle > 12.f)
+    {
+        const float Lock = FMath::DegreesToRadians(FMath::Clamp(Angle / 42.f, 0.f, 1.f) * V.Road.SteeringLock);
+        const float Radius = (V.Road.FrontAxle + V.Road.RearAxle) / FMath::Max(FMath::Tan(Lock), .05f);
+        Want = FMath::Min(Want, FMath::Sqrt(FMath::Max(bTrack ? FMath::Max(GPalmPoliceSwatSide, 1000.f) : GPalmPoliceSwatSide, 50.f) * Radius));
+        if (Angle > 25.f && (bDrives ? Gap > GPalmPoliceSwatHoldMin : Gap > GPalmPoliceSwatStand + 300.f)) Want = FMath::Max(Want, 300.f);
+    }
+
+    const double Now = World->GetTimeSeconds();
+    static int32 Move = 0, Moves = 0;
+    static double MoveEnd = 0., MoveBegan = 0.;
+    static float MoveDir = 0.f;
+    static TWeakObjectPtr<const APalmVehicle> MoveOf;
+    if (MoveOf.Get() != &V) { MoveOf = &V; Move = 0; }
+    const bool bRoomToTurn = bDrives ? Gap > 900.f : Gap > GPalmPoliceSwatStand + 300.f;
+    if (Move == 0 && Angle > 100.f && FMath::Abs(V.Speed) < 500.f && bRoomToTurn)
+    {
+        Move = 1; Moves = 0; MoveDir = FMath::Sign(Turn); MoveBegan = Now; MoveEnd = Now + 2.2;
+        UE_LOG(LogTemp, Display, TEXT("PALM_POLICESWAT turn begins unit=%s at (%.0f,%.0f) turn %.0f gap %.0f frame %llu t=%.3f"), *V.GetName(), Here.X, Here.Y, Turn, Gap, (unsigned long long)GFrameCounter, Now);
+    }
+    if (Move != 0)
+    {
+        if (Angle < 28.f || Moves > 7 || !bRoomToTurn)
+        {
+            UE_LOG(LogTemp, Display, TEXT("PALM_POLICESWAT turn ends unit=%s at (%.0f,%.0f) turn %.0f moves %d frame %llu t=%.3f"), *V.GetName(), Here.X, Here.Y, Turn, Moves + 1, (unsigned long long)GFrameCounter, Now);
+            Move = 0;
+        }
+        else
+        {
+            if (Now >= MoveEnd || (Now > MoveBegan + .8 && FMath::Abs(V.Speed) < 35.f)) { Move = 3 - Move; ++Moves; MoveBegan = Now; MoveEnd = Now + 2.; }
+            V.Steering = Move == 1 ? MoveDir : -MoveDir;
+            Want = Move == 1 ? 380.f : -330.f;
+        }
+    }
+
+    if (Move == 0 && bDrives && GPalmPoliceSwatPasses.IsValid() && Angle < 12.f) Want = FMath::Max(Want, FMath::Min(In > 0.f ? 1400.f : 0.f, V.Road.TopSpeed));
+
+    if (Move == 0 && bDrives && GPalmPoliceSwatPasses.IsValid())
+    {
+        const float HisPace = FMath::Max(float(FVector::DotProduct(His->Road.Velocity, Fwd)), GPalmSwatTrail.Num() >= 3 ? float(His->Road.Velocity.Size2D()) : 0.f);
+        float Ceiling = FMath::Max(0.f, HisPace + (Gap - (GPalmPoliceSwatHoldMin + GPalmPoliceSwatHoldMax) * .5f) * .9f);
+        if (Gap < GPalmPoliceSwatHoldMin) Ceiling = FMath::Min(Ceiling, FMath::Max(0.f, HisPace - 400.f));
+        Want = FMath::Min(Want, Ceiling);
+    }
+
+    const APalmVehicle* Before = nullptr;
+    float BeforeRoom = 0.f;
+    for (TActorIterator<APalmVehicle> It(World); It && Want > 0.f; ++It)
+    {
+        const APalmVehicle& W = **It;
+        if (&W == &V || &W == His || W.Kind != EPalmVehicleKind::Car || W.IsHidden()) continue;
+        if (bDrives && GPalmPoliceSwatWaitsFor.Get() != &W) continue;
+        if (GPalmPoliceSwatPasses.Get() == &W) continue;
+        if (UPalmHotelLobby::Around(Here)) continue;
+        const FVector To = W.GetActorLocation() - Here;
+        const float Ahead = float(FVector::DotProduct(To, Fwd)), Side = float(FVector::DotProduct(To, Right));
+        const float Room = Ahead - float(V.Hull->GetUnscaledBoxExtent().X + W.Hull->GetUnscaledBoxExtent().X);
+        const float Wide = W.bPatrolUnit ? 300.f : float(V.Hull->GetUnscaledBoxExtent().Y + W.Hull->GetUnscaledBoxExtent().Y) + 10.f;
+        if (Ahead <= 0.f || Room > 2200.f || FMath::Abs(Side) > Wide) continue;
+        const float Limit = FMath::Max(0.f, float(FVector::DotProduct(W.Road.Velocity, Fwd)) + (Room - 500.f) * .9f);
+        if (Limit < Want) { Want = Limit; Before = &W; BeforeRoom = Room; }
+    }
+    if (Move == 0 && bDrives && Gap > 900.f && UPalmHotelLobby::Around(Here)) Want = FMath::Max(Want, Angle > 30.f ? 1050.f : 1550.f);
+
+    if (Move == 0 && Law::On() && bDrives && Gap > 900.f && V.Speed > 480.f && FVector::DotProduct(Pawn->GetActorLocation() - Here, Fwd) < 0. && FVector::DotProduct(His->Road.Velocity, Fwd) < -300.) Want = 0.f;
+    if (Move == 0) Want = ClipPathClear(V, Want, !UPalmHotelLobby::Around(Here));
+    static double NextLine = 0.;
+    if (Now >= NextLine || Now < NextLine - 2.)
+    {
+        NextLine = Now + 1.;
+        UE_LOG(LogTemp, Display, TEXT("PALM_POLICESWAT chase unit=%s at (%.0f,%.0f) gap %.0f his %.0f own %.0f want %.0f law %.0f turn %.0f drives=%d next (%.0f,%.0f) before=%s room %.0f move=%d round=%s track=%d path %.0f bend %.0f frame %llu t=%.3f"),
+            *V.GetName(), Here.X, Here.Y, Gap, bDrives ? float(His->Road.Velocity.Size2D()) : float(Pawn->GetVelocity().Size2D()), V.Speed, Want, In, Turn, bDrives ? 1 : 0, Next.X, Next.Y,
+            Before ? *Before->GetName() : TEXT("none"), BeforeRoom, Move, GPalmPoliceSwatPasses.IsValid() ? *GPalmPoliceSwatPasses->GetName() : TEXT("none"), bTrack ? 1 : 0, GPalmSwatTruckPath, GPalmSwatTruckBend, (unsigned long long)GFrameCounter, Now);
+    }
+    return Want;
+}
+
+void FPalmPoliceNear::MakeBar(APalmVehicle& V, FBar& Bar)
+{
+    Bar.bMade = true;
+    UStaticMeshComponent* Siren = nullptr;
+    for (UStaticMeshComponent* Extra : V.Extras) { if (Extra && Extra->GetFName() == FName(TEXT("Siren"))) Siren = Extra; }
+
+    const auto Instances = [](UStaticMeshComponent* Piece, const TCHAR* Param, TArray<TWeakObjectPtr<UMaterialInstanceDynamic>>& Out, TArray<float>& Was)
+    {
+        TMap<UMaterialInterface*, UMaterialInstanceDynamic*> Reuse;
+        for (int32 Slot = 0; Piece && Slot < Piece->GetNumMaterials(); ++Slot)
+        {
+            UMaterialInterface* Original = Piece->GetMaterial(Slot);
+            float Own = 0.f;
+            if (!Original || !Original->GetScalarParameterValue(FHashedMaterialParameterInfo(FName(Param)), Own)) continue;
+            UMaterialInstanceDynamic* MID = Cast<UMaterialInstanceDynamic>(Original);
+            if (!MID)
+            {
+                if (UMaterialInstanceDynamic** Found = Reuse.Find(Original)) MID = *Found;
+                else { MID = UMaterialInstanceDynamic::Create(Original, Piece); Reuse.Add(Original, MID); }
+                Piece->SetMaterial(Slot, MID);
+            }
+            bool bHave = false;
+            for (const TWeakObjectPtr<UMaterialInstanceDynamic>& Known : Out) bHave |= Known.Get() == MID;
+            if (!bHave) { Out.Add(MID); Was.Add(Own); }
+        }
+    };
+    Instances(Siren, TEXT("On"), Bar.Siren, Bar.SirenWas);
+    Instances(V.Body.Get(), TEXT("Lights"), Bar.Head, Bar.HeadWas);
+
+    FVector Ends[2];
+    USceneComponent* Parent = V.ModelRoot.Get();
+    if (Siren && Siren->GetStaticMesh())
+    {
+
+        const FBoxSphereBounds B = Siren->GetStaticMesh()->GetBounds();
+        const bool bAcrossY = B.BoxExtent.Y >= B.BoxExtent.X;
+        const FVector Half = bAcrossY ? FVector(0., B.BoxExtent.Y * .55, 0.) : FVector(B.BoxExtent.X * .55, 0., 0.);
+        const FVector Top = B.Origin + FVector(0., 0., B.BoxExtent.Z * .35);
+        Ends[0] = Top + Half; Ends[1] = Top - Half;
+        Parent = Siren;
+        Bar.What = FString::Printf(TEXT("pack-siren box (%.0f,%.0f,%.0f)+-(%.0f,%.0f,%.0f)"), B.Origin.X, B.Origin.Y, B.Origin.Z, B.BoxExtent.X, B.BoxExtent.Y, B.BoxExtent.Z);
+    }
+    else
+    {
+
+        const double Side = double(V.Dimensions.Y) * .28, Roof = double(V.Dimensions.Z) + 8.;
+        Ends[0] = FVector(-10., -Side, Roof); Ends[1] = FVector(-10., Side, Roof);
+        Bar.What = TEXT("no-pack-siren roof-sides");
+    }
+    if (GSet.RedLeft == 0) Swap(Ends[0], Ends[1]);
+
+    UStaticMesh* Plane = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Plane.Plane"));
+    UMaterialInterface* GlowMaterial = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/PalmHeat/BlastFx/Materials/M_PalmGlow.M_PalmGlow"));
+    if (GlowMaterial) GlowMaterial->GetScalarParameterValue(FHashedMaterialParameterInfo(FName(TEXT("Glow"))), Bar.GlowOwn);
+    static const FLinearColor Tints[2] = {FLinearColor(1.f, .04f, .02f), FLinearColor(.05f, .22f, 1.f)};
+    for (int32 K = 0; K < 2; ++K)
+    {
+        if (Plane && GlowMaterial)
+        {
+
+            UStaticMeshComponent* Card = NewObject<UStaticMeshComponent>(&V, NAME_None, RF_Transient);
+            Card->SetMobility(EComponentMobility::Movable);
+            Card->SetupAttachment(Parent);
+            Card->SetRelativeLocation(Ends[K]);
+            Card->SetUsingAbsoluteRotation(true);
+            Card->SetUsingAbsoluteScale(true);
+            Card->SetStaticMesh(Plane);
+            Card->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+            Card->SetCastShadow(false);
+            Card->SetCanEverAffectNavigation(false);
+            Card->bAffectDistanceFieldLighting = false;
+            Card->bAffectDynamicIndirectLighting = false;
+            Card->SetVisibleInRayTracing(false);
+            UMaterialInstanceDynamic* Copy = UMaterialInstanceDynamic::Create(GlowMaterial, Card);
+            Copy->SetVectorParameterValue(TEXT("Tint"), Tints[K]);
+            for (int32 I = 0; I < FMath::Max(1, Card->GetNumMaterials()); ++I) Card->SetMaterial(I, Copy);
+            Card->SetVisibility(false);
+            Card->RegisterComponent();
+            Bar.Card[K] = Card; Bar.Glow[K] = Copy;
+        }
+        UPointLightComponent* Light = NewObject<UPointLightComponent>(&V, NAME_None, RF_Transient);
+        Light->SetMobility(EComponentMobility::Movable);
+        Light->SetupAttachment(Parent);
+        Light->SetRelativeLocation(Ends[K] + FVector(0., 0., 30.));
+        Light->SetIntensityUnits(ELightUnits::Candelas);
+        Light->SetUseInverseSquaredFalloff(true);
+        Light->SetAttenuationRadius(GSet.LightRadius);
+        Light->SetSourceRadius(12.f);
+        Light->SetLightColor(Tints[K]);
+        Light->SetCastShadows(false);
+        Light->SetCastRaytracedShadows(ECastRayTracedShadow::Disabled);
+        Light->SetVolumetricScatteringIntensity(0.f);
+        Light->SetIntensity(0.f);
+        Light->SetVisibility(false);
+        Light->RegisterComponent();
+        Bar.Light[K] = Light;
+    }
+    UE_LOG(LogTemp, Display, TEXT("PALM_POLICENEAR bar made unit=%s id=%s body=%s what=%s bar_materials=%d (scalar On, own %.2f) lamp_materials=%d (scalar Lights, own %.2f) cards=%d glow_own %.2f red_left=%d"),
+        *V.GetName(), *V.ModelId, *V.GetBodyKey(), *Bar.What, Bar.Siren.Num(), Bar.SirenWas.Num() ? Bar.SirenWas[0] : -1.f, Bar.Head.Num(), Bar.HeadWas.Num() ? Bar.HeadWas[0] : -1.f,
+        (Bar.Card[0].IsValid() ? 1 : 0) + (Bar.Card[1].IsValid() ? 1 : 0), Bar.GlowOwn, GSet.RedLeft);
+}
+
+void FPalmPoliceNear::Lights(APalmVehicle& V)
+{
+    if (V.Kind != EPalmVehicleKind::Car) return;
+    const bool bLit = (V.bPatrolUnit && V.bResponding && !V.Driver) || (GPalmPoliceNearBarTest != 0 && V.ModelId == TEXT("PoliceCruiser"));
+    FBar* Bar = GPalmPoliceNearBars.Find(&V);
+    if (!bLit && (!Bar || !Bar->bLit)) return;
+    UWorld* World = V.GetWorld();
+    if (!World) return;
+    if (!Bar) Bar = &GPalmPoliceNearBars.Add(&V);
+    if (!Bar->bMade) MakeBar(V, *Bar);
+    const double Now = World->GetTimeSeconds();
+
+    const int32 Phase = bLit ? (FMath::FloorToInt(Now * double(GSet.FlashHz) * 2.) & 1) : -1;
+    const APalmController* PC = Cast<APalmController>(World->GetFirstPlayerController());
+    const int32 Day = FMath::Clamp(PC ? PC->GetLightPhase() : 1, 0, 2);
+
+    float HourLamp = GSet.Lamp[Day], HourLight = GSet.Light[Day], HourBar = GSet.Bar[Day], HourHead = GSet.Head[Day];
+    if (ClipPolice::GLive) { HourLamp = GSet.Lamp[2] * ClipPolice::GGlow; HourLight = GSet.Light[2] * ClipPolice::GLight; HourBar = GSet.Bar[2]; HourHead = GSet.Head[2] * ClipPolice::GHead; }
+
+    for (int32 I = 0; I < Bar->Siren.Num(); ++I) { if (UMaterialInstanceDynamic* M = Bar->Siren[I].Get()) M->SetScalarParameterValue(TEXT("On"), bLit ? HourBar * GPalmPoliceNearBar : Bar->SirenWas[I]); }
+    for (int32 I = 0; I < Bar->Head.Num(); ++I) { if (UMaterialInstanceDynamic* M = Bar->Head[I].Get()) M->SetScalarParameterValue(TEXT("Lights"), bLit ? HourHead * GPalmPoliceNearHead : Bar->HeadWas[I]); }
+    const FVector Cam = PC && PC->PlayerCameraManager ? PC->PlayerCameraManager->GetCameraLocation() : V.GetActorLocation() + FVector(0., 0., 1000.);
+    for (int32 K = 0; K < 2; ++K)
+    {
+        const bool bOn = Phase == K;
+        if (UStaticMeshComponent* Card = Bar->Card[K].Get())
+        {
+            Card->SetVisibility(bOn);
+            if (bOn)
+            {
+
+                const FVector At = Card->GetComponentLocation();
+                const float Away = float(FVector::Dist(Cam, At));
+                const float Size = GSet.LampSize * FMath::Clamp(Away / FMath::Max(GSet.LampFar, 1.f), 1.f, FMath::Max(GSet.LampGrow, 1.f));
+                Card->SetWorldScale3D(FVector(Size / 100.f));
+                Card->SetWorldRotation(FRotationMatrix::MakeFromZ(Cam - At).Rotator());
+                if (UMaterialInstanceDynamic* Glow = Bar->Glow[K].Get()) Glow->SetScalarParameterValue(TEXT("Glow"), Bar->GlowOwn * HourLamp * GPalmPoliceNearLamp);
+            }
+        }
+        if (UPointLightComponent* Light = Bar->Light[K].Get())
+        {
+            Light->SetVisibility(bOn);
+            if (bOn) Light->SetIntensity(HourLight * GPalmPoliceNearLight);
+        }
+    }
+    if (bLit != Bar->bLit)
+        UE_LOG(LogTemp, Display, TEXT("PALM_POLICENEAR bar unit=%s lit=%d day_phase=%d bar_on %.1f lamps_on %.1f glow %.0f candelas %.0f frame %llu t=%.3f"), *V.GetName(), bLit ? 1 : 0, Day,
+            HourBar * GPalmPoliceNearBar, HourHead * GPalmPoliceNearHead, Bar->GlowOwn * HourLamp * GPalmPoliceNearLamp, HourLight * GPalmPoliceNearLight, (unsigned long long)GFrameCounter, Now);
+    Bar->bLit = bLit; Bar->Phase = Phase;
+}
