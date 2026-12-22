@@ -1,0 +1,172 @@
+#include "PalmMapBeachFleet.h"
+
+#include "PalmMap.h"
+#include "PalmVehicle.h"
+#include "Components/PrimitiveComponent.h"
+#include "CollisionQueryParams.h"
+#include "CollisionShape.h"
+#include "Engine/EngineTypes.h"
+#include "Engine/HitResult.h"
+#include "Engine/OverlapResult.h"
+#include "Engine/World.h"
+#include "GameFramework/Character.h"
+#include "HAL/PlatformTime.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+
+namespace
+{
+
+struct FBeachCar
+{
+    const TCHAR* Id;
+    float X, Y, Base, Heading;
+    int32 Role;
+    int32 Place;
+};
+struct FBeachPlace
+{
+    float X, Y, Base, Heading;
+    int32 StripCm, Flags, Bay, Slot;
+};
+
+#define PALM_BEACH_CAR(Id, X, Y, Base, Heading, Role, Place) {Id, X, Y, Base, Heading, Role, Place},
+#define PALM_BEACH_PLACE(X, Y, Base, Heading, StripCm, Flags, Bay, Slot)
+const FBeachCar GCars[] = {
+#include "PalmMapBeach_Fleet.inl"
+};
+#undef PALM_BEACH_CAR
+#undef PALM_BEACH_PLACE
+#define PALM_BEACH_CAR(Id, X, Y, Base, Heading, Role, Place)
+#define PALM_BEACH_PLACE(X, Y, Base, Heading, StripCm, Flags, Bay, Slot) {X, Y, Base, Heading, StripCm, Flags, Bay, Slot},
+const FBeachPlace GPlaces[] = {
+#include "PalmMapBeach_Fleet.inl"
+};
+#undef PALM_BEACH_CAR
+#undef PALM_BEACH_PLACE
+
+const double SeaZ = -500.;
+const double SeaSkin = 2.;
+
+const double ProbeUp = 170.;
+const double ProbeDown = 2500.;
+
+const double SeamReach = 60.;
+
+const double LimitX0 = -55000., LimitX1 = 114000., LimitY0 = -277000., LimitY1 = 225000.;
+
+const double BaseTrust = 6.;
+
+double GLastEdgeLine = -10.;
+}
+
+bool FPalmBeachFleet::Spawn(UWorld* World, TFunctionRef<APalmVehicle*(const TCHAR* Id, float X, float Y, float Base, float Heading)> Make)
+{
+    if (!World || PalmMap::Of(World).FleetTable != 1) return false;
+
+    int32 ParkedLimit = MAX_int32;
+    const bool bLimited = FParse::Value(FCommandLine::Get(), TEXT("-PalmBeachParked="), ParkedLimit);
+    ParkedLimit = FMath::Max(ParkedLimit, 0);
+    int32 Rows = 0, Made = 0, Failed = 0, His = 0, ByStart = 0, Parked = 0, Skipped = 0, Traced = 0, Kept = 0, Blocked = 0;
+    double WorstBase = 0.;
+    const FCollisionObjectQueryParams Static(ECC_WorldStatic);
+    for (const FBeachCar& Row : GCars)
+    {
+        ++Rows;
+        if (Row.Role == 3 && Parked + Skipped >= ParkedLimit) { ++Skipped; continue; }
+
+        float Base = Row.Base;
+        FHitResult Floor;
+        const FVector At(Row.X, Row.Y, Row.Base);
+        const bool bFloor = World->LineTraceSingleByObjectType(Floor, At + FVector(0., 0., 130.), At - FVector(0., 0., 150.), Static,
+            FCollisionQueryParams(SCENE_QUERY_STAT(PalmBeachFleetFloor), false));
+        const double Found = bFloor ? Floor.ImpactPoint.Z : 0.;
+        const bool bTrusted = bFloor && FMath::Abs(Found - Row.Base) <= BaseTrust;
+        if (bTrusted) { Base = float(Found); ++Traced; WorstBase = FMath::Max(WorstBase, FMath::Abs(Found - Row.Base)); }
+        else ++Kept;
+
+        FString Blocker;
+        {
+            TArray<FOverlapResult> Hits;
+            FCollisionQueryParams Query(SCENE_QUERY_STAT(PalmBeachFleetRoom), false);
+            World->OverlapMultiByChannel(Hits, FVector(Row.X, Row.Y, Base + 95.), FRotator(0.f, Row.Heading, 0.f).Quaternion(), ECC_Pawn,
+                FCollisionShape::MakeBox(FVector(200., 85., 60.)), Query);
+            for (const FOverlapResult& Hit : Hits)
+            {
+                if (!Hit.bBlockingHit) continue;
+                Blocker = FString::Printf(TEXT("%s.%s"), Hit.GetActor() ? *Hit.GetActor()->GetName() : TEXT("none"), Hit.GetComponent() ? *Hit.GetComponent()->GetName() : TEXT("none"));
+                ++Blocked;
+                break;
+            }
+        }
+        APalmVehicle* Vehicle = Make(Row.Id, Row.X, Row.Y, Base, Row.Heading);
+        if (Vehicle) { ++Made; (Row.Role == 1 ? His : Row.Role == 2 ? ByStart : Parked) += 1; }
+        else ++Failed;
+        UE_LOG(LogTemp, Display, TEXT("PALM_FLEET_BEACH car n=%d id=%s role=%s at=(%.1f,%.1f) yaw=%.0f base_table=%.1f base_found=%s base=%.1f floor=%s place=%d room=%s made=%d"),
+            Rows - 1, Row.Id, Row.Role == 1 ? TEXT("his") : Row.Role == 2 ? TEXT("by_start") : TEXT("parked"), Row.X, Row.Y, Row.Heading, Row.Base,
+            bFloor ? *FString::Printf(TEXT("%.1f"), Found) : TEXT("none"), Base,
+            bFloor && Floor.GetComponent() ? *Floor.GetComponent()->GetName() : TEXT("none"), Row.Place, Blocker.IsEmpty() ? TEXT("free") : *Blocker, Vehicle ? 1 : 0);
+    }
+    const FPalmMapRecord& Map = PalmMap::Of(World);
+    UE_LOG(LogTemp, Display, TEXT("PALM_FLEET_BEACH summary map=%s rows=%d made=%d failed=%d his=%d by_start=%d parked=%d parked_left_out=%d parked_limit=%s base_from_game=%d base_from_table=%d worst_base_cm=%.1f blocked=%d places=%d boats=0 helicopters=0 island_edge=%d"),
+        *World->GetMapName(), Rows, Made, Failed, His, ByStart, Parked, Skipped, bLimited ? *FString::FromInt(ParkedLimit) : TEXT("none"), Traced, Kept, WorstBase, Blocked,
+        int32(UE_ARRAY_COUNT(GPlaces)), Map.bIslandEdge ? 1 : 0);
+    return true;
+}
+
+bool FPalmBeachFleet::OwnEdge(const UWorld* World)
+{
+    return World && !PalmMap::Of(World).bIslandEdge;
+}
+
+bool FPalmBeachFleet::IsWater(const APalmVehicle& Vehicle, const FVector& P, const FVector& Step)
+{
+    const UWorld* World = Vehicle.GetWorld();
+    if (!World) return false;
+    const FVector At = P + Step;
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(PalmBeachEdge), false, &Vehicle);
+    if (const ACharacter* Driver = Vehicle.GetDriverCharacter()) Query.AddIgnoredActor(Driver);
+    const FCollisionObjectQueryParams Static(ECC_WorldStatic);
+    const auto Ground = [World, &Query, &Static](const FVector& Where, FHitResult& Hit)
+    {
+        return World->LineTraceSingleByObjectType(Hit, Where + FVector(0., 0., ProbeUp), Where - FVector(0., 0., ProbeDown), Static, Query);
+    };
+    FHitResult Hit;
+    bool bGround = Ground(At, Hit);
+    if (!bGround)
+    {
+        const FVector Around[] = {FVector(SeamReach, 0., 0.), FVector(-SeamReach, 0., 0.), FVector(0., SeamReach, 0.), FVector(0., -SeamReach, 0.)};
+        for (const FVector& Offset : Around)
+            if (Ground(At + Offset, Hit)) { bGround = true; break; }
+    }
+    if (bGround && Hit.ImpactPoint.Z > SeaZ + SeaSkin) return false;
+    const double Now = FPlatformTime::Seconds();
+    if (Now - GLastEdgeLine > 1.)
+    {
+        GLastEdgeLine = Now;
+        UE_LOG(LogTemp, Display, TEXT("PALM_FLEET_BEACH edge why=%s id=%s at=(%.0f,%.0f,%.0f) ground_z=%s on=%s driver=%d (the vehicle is stopped there, as at the old island's shore)"),
+            bGround ? TEXT("sea") : TEXT("no-ground"), *Vehicle.GetDisplayName(), At.X, At.Y, At.Z, bGround ? *FString::Printf(TEXT("%.1f"), Hit.ImpactPoint.Z) : TEXT("none"),
+            bGround && Hit.GetComponent() ? *Hit.GetComponent()->GetName() : TEXT("none"), Vehicle.GetDriverCharacter() ? 1 : 0);
+    }
+    return true;
+}
+
+FVector FPalmBeachFleet::Limit(const UWorld* World, const FVector& Next)
+{
+    return FVector(FMath::Clamp(Next.X, LimitX0, LimitX1), FMath::Clamp(Next.Y, LimitY0, LimitY1), Next.Z);
+}
+
+int32 FPalmBeachFleet::NumPlaces()
+{
+    return int32(UE_ARRAY_COUNT(GPlaces));
+}
+
+bool FPalmBeachFleet::Place(int32 Index, FVector& OutAt, float& OutYaw, int32& OutFlags)
+{
+    if (Index < 0 || Index >= int32(UE_ARRAY_COUNT(GPlaces))) return false;
+    const FBeachPlace& Row = GPlaces[Index];
+    OutAt = FVector(Row.X, Row.Y, Row.Base);
+    OutYaw = Row.Heading;
+    OutFlags = Row.Flags;
+    return true;
+}
