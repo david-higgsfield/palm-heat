@@ -1,0 +1,260 @@
+#include "GulfHUD.h"
+#include "GulfCharacter.h"
+#include "PalmWantedNow.h"
+#include "PalmController.h"
+#include "PalmMotion.h"
+#include "PalmGroundFinish.h"
+#include "PalmMap.h"
+
+#include "PalmMapBeachMM.h"
+
+#include "PalmMapBeachEdges.h"
+
+#include "PalmVehicle.h"
+#include "Engine/Canvas.h"
+#include "Engine/Engine.h"
+#include "CanvasItem.h"
+#include "Engine/Texture2D.h"
+#include "EngineUtils.h"
+#include "Fonts/CompositeFont.h"
+#include "Misc/Paths.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "ImageUtils.h"
+#include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
+#include "PalmCarGrenade.h"
+#include "PalmCarWreck.h"
+#include "PalmHotelNew.h"
+#include "PalmHotelLobby.h"
+#include "PalmMapBeach_MiniMap.inl"
+#include "PalmDetailHUD.inl"
+
+bool PalmClipWheelOnly(){int32 V=0;static const int32 Asked=FParse::Value(FCommandLine::Get(),TEXT("-PalmClipHud="),V)?V:0;return Asked==2;}
+bool PalmClipLook(){int32 V=0;static const int32 Asked=FParse::Value(FCommandLine::Get(),TEXT("-PalmClipHud="),V)?V:0;return Asked>=2;}
+namespace
+{
+const FLinearColor Cream(.99f,.92f,.72f,1), Coral(.99f,.39f,.24f,1), Sea(.025f,.15f,.18f,1);
+const FLinearColor Dark(.018f,.034f,.046f,.86f), Mint(.42f,.86f,.72f,1);
+
+bool PalmClipHud()
+{
+    static int32 Asked=-1;
+    if(Asked<0){
+        Asked=0;FParse::Value(FCommandLine::Get(),TEXT("-PalmClipHud="),Asked);
+        if(Asked==2)UE_LOG(LogTemp,Display,TEXT("PALM_CLIPHUD start value=2 from=command-line: nothing but the weapon wheel is drawn"));
+        if(Asked==1)UE_LOG(LogTemp,Display,TEXT("PALM_CLIPHUD start value=1 from=command-line: the tester's rows K, H, O, B and the character's label are not drawn; the launcher's reticle only while he aims"));
+    }
+    return Asked>=1;
+}
+
+bool PalmClipNoMap()
+{
+    static int32 Asked=-1;
+    if(Asked<0){
+        Asked=0;FParse::Value(FCommandLine::Get(),TEXT("-PalmClipNoMap="),Asked);
+        if(Asked==1)UE_LOG(LogTemp,Display,TEXT("PALM_CLIPNOMAP start value=1 from=command-line: the corner mini map and its place name are not drawn"));
+    }
+    return Asked==1;
+}
+
+TSharedRef<FCompositeFont> PalmFont(const TCHAR* Filename)
+{
+    auto Font=MakeShared<FCompositeFont>(NAME_None, FPaths::ProjectContentDir()/TEXT("PalmHeat/Fonts")/Filename,
+        EFontHinting::Default, EFontLoadingPolicy::LazyLoad);
+    FCompositeSubFont& Cyrillic=Font->SubTypefaces.AddDefaulted_GetRef();
+    Cyrillic.CharacterRanges.Add(FInt32Range::Inclusive(0x0400,0x052F));
+    Cyrillic.Typeface.AppendFont(NAME_None,FPaths::EngineContentDir()/TEXT("Slate/Fonts/Roboto-Regular.ttf"),
+        EFontHinting::Default,EFontLoadingPolicy::LazyLoad);
+    return Font;
+}
+}
+void AGulfHUD::Label(const FString& Value,float X,float Y,float Scale,FLinearColor Color,bool Center)
+{
+    static const auto Heading=PalmFont(TEXT("Anton-Regular.ttf"));
+    static const auto Body=PalmFont(TEXT("BarlowCondensed-SemiBold.ttf"));
+    const FSlateFontInfo Font(Scale>=2.f?Heading:Body, FMath::Max(8.f,16.f*Scale));
+    FCanvasTextItem T(FVector2D(X,Y),FText::FromString(Value),Font,Color);
+
+    T.Font=GEngine->GetMediumFont();
+    T.bCentreX=Center;
+    T.EnableShadow(FLinearColor(0,0,0,.65f),FVector2D(1,1));
+    Canvas->DrawItem(T);
+}
+void AGulfHUD::Map(FVector2D Origin,FVector2D Size,bool bLarge)
+{
+    auto Point=[&](float E,float N){return Origin+FVector2D((E+245)/515.f*Size.X,(265-N)/530.f*Size.Y);};
+    auto Strip=[&](float E0,float N0,float E1,float N1,FLinearColor Color){
+        const auto A=Point(E0,N1), B=Point(E1,N0);DrawRect(Color,A.X,A.Y,B.X-A.X,B.Y-A.Y);};
+    auto Road=[&](float E0,float N0,float E1,float N1,float Width,FLinearColor C){
+        auto A=Point(E0,N0),B=Point(E1,N1);DrawLine(A.X,A.Y,B.X,B.Y,C,Width);};
+    DrawRect(Sea,Origin.X,Origin.Y,Size.X,Size.Y);
+    for(int N=-240;N<240;N+=6){
+        const float East=APalmController::Coast(N);
+        Strip(-176,N,East,N+6,FLinearColor(.29f,.40f,.33f,1));
+        Strip(49,N,East,N+6,FLinearColor(.77f,.66f,.43f,1));
+    }
+    const FLinearColor StreetColor(.80f,.84f,.75f,1);
+    const float RW=FMath::Max(1.f,Size.X*.013f);
+    for(float E:{-160.f,-101.f,0.f}) Road(E,-196,E,196,RW,StreetColor);
+    for(float N:{-192.f,-150.f,0.f,150.f,192.f}) Road(-164,N,6,N,RW*.75f,StreetColor);
+    Road(44,150,248,150,RW,Coral);Strip(205,128,250,172,Coral);
+    Road(-236,214,-176,214,RW,StreetColor);
+    if(bLarge){
+        for(TActorIterator<APalmVehicle> It(GetWorld());It;++It) {
+            const auto V=It->GetActorLocation()/100;auto Mark=Point(V.Y,V.X);
+            if(Mark.X>Origin.X && Mark.X<Origin.X+Size.X && Mark.Y>Origin.Y && Mark.Y<Origin.Y+Size.Y) DrawRect(Coral,Mark.X-2,Mark.Y-2,4,4);
+        }
+        float S=FMath::Clamp(Size.X/600.f,.65f,1.1f);
+        struct FPlace { float East, North; const TCHAR* Name; };
+        const FPlace Places[]={{-110,-180,TEXT("SOUTH POINTE")},{-101,200,TEXT("MARINA")},{80,-80,TEXT("SOUTH BEACH")},{188,174,TEXT("SUNSET PIER")}};
+        for(const FPlace& Place:Places){
+            const auto Mark=Point(Place.East,Place.North);
+            Label(Place.Name,Mark.X,Mark.Y,S,Cream,true);
+        }
+    }
+    if(const APawn* Pawn=GetOwningPlayerController()->GetPawn()){
+        const auto V=Pawn->GetActorLocation()/100;
+        auto P=Point(V.Y,V.X);
+        P.X=FMath::Clamp(P.X,Origin.X+4,Origin.X+Size.X-4);P.Y=FMath::Clamp(P.Y,Origin.Y+4,Origin.Y+Size.Y-4);
+        const float L=bLarge?10.f:6.f;auto F=Pawn->GetActorForwardVector();
+        DrawRect(Cream,P.X-2.5f,P.Y-2.5f,5,5);DrawLine(P.X,P.Y,P.X+F.Y*L,P.Y-F.X*L,Coral,3);
+    }
+}
+void AGulfHUD::DrawHUD()
+{
+    Super::DrawHUD();
+    auto* PC=Cast<APalmController>(GetOwningPlayerController());
+    if(!Canvas || !PC) return;
+    const float W=Canvas->ClipX,H=Canvas->ClipY,S=FMath::Clamp(FMath::Min(W/1400.f,H/850.f),.55f,1.55f);
+    const bool Detailed = DetailOverlay.GetValueOnGameThread() && !PalmClipWheelOnly() && !PalmMap::Of(GetWorld()).bIslandMaps;
+    const float WheelScale = Detailed ? FMath::Clamp(FMath::Min(W/1400.f,H/850.f),.55f,3.f) : S;
+    PrepareWheelArt(WheelScale);
+
+    const float MapCover=UPalmMapStage::Cover(this);
+    if(MapCover>0.f) DrawRect(FLinearColor(0,0,0,MapCover),0,0,W,H);
+    const EPalmScreen Page=PC->GetScreen();
+    if(Page==EPalmScreen::Title){
+        DrawRect(FLinearColor(.01f,.025f,.034f,.54f),0,0,W,H);
+        const float X=W*.11f, Y=H*.22f, R=100*S;
+        for (int32 I=0;I<100;++I) {
+            const float T=(I+.5f)/50.f-1.f;
+            if(T>0 && I%7==0) continue;
+            const float Width=R*FMath::Sqrt(1.f-T*T);
+            DrawRect(FLinearColor::LerpUsingHSV(FLinearColor(1.f,.7f,.25f),Coral,I/100.f),
+                X+155*S-Width,Y+65*S+R*T,Width*2.f,R*.021f);
+        }
+        Label(TEXT("PALM"),X,Y,6.f*S,Cream);
+        Label(TEXT("HEAT"),X+38*S,Y+96*S,6.f*S,Coral);
+        DrawRect(Mint,X+38*S,Y+216*S,245*S,3*S);
+        Label(TEXT("MIAMI BEACH  ·  OCEAN DRIVE"),X+38*S,Y+228*S,1.2f*S,Cream);
+        Label(TEXT("ENTER   /   PLAY"),W*.5f,H*.85f,1.4f*S,Cream,true);
+        return;
+    }
+    if(Page==EPalmScreen::Pause || Page==EPalmScreen::Controls || Page==EPalmScreen::Settings){
+        DrawRect(FLinearColor(.01f,.028f,.038f,.86f),0,0,W,H);
+        const float X=W*.13f,Y=H*.23f;
+        Label(Page==EPalmScreen::Pause?TEXT("PAUSED"):Page==EPalmScreen::Settings?TEXT("SETTINGS"):TEXT("CONTROLS"),X,Y,3.5f*S,Cream);
+        if(Page==EPalmScreen::Controls){
+            const TCHAR* Keys[]={TEXT("W A S D"),TEXT("SHIFT / ALT"),TEXT("SPACE / C"),TEXT("F / T"),TEXT("[  /  ]"),TEXT("V / M"),TEXT("L"),TEXT("P / F1")};
+            const TCHAR* Actions[]={TEXT("Move or drive"),TEXT("Sprint / walk"),TEXT("Jump / crouch"),TEXT("Interact or enter a vehicle / greet"),TEXT("Previous / next character"),TEXT("Camera / map"),TEXT("Time of day"),TEXT("Pause / hide HUD")};
+            for(int32 I=0;I<UE_ARRAY_COUNT(Keys);++I){
+                const float Row=Y+(100+I*32)*S;
+                Label(Keys[I],X,Row,1.12f*S,Mint);Label(Actions[I],X+160*S,Row,1.12f*S,Cream);
+            }
+            Label(TEXT("ENTER   /   BACK"),X,H*.84f,S,Cream);
+        }else{
+            const TCHAR* Main[]={TEXT("Resume"),TEXT("Controls"),TEXT("Settings")};
+            const TCHAR* Settings[]={TEXT("Ambience"),TEXT("Time of day")};
+            const TCHAR* Lights[]={TEXT("Day"),TEXT("Sunset"),TEXT("Night")};
+            const int32 Rows = Page==EPalmScreen::Pause ? UE_ARRAY_COUNT(Main) : UE_ARRAY_COUNT(Settings);
+            for(int32 I=0;I<Rows;++I){
+                const float Row=Y+(100+I*54)*S;
+                const FLinearColor Color=I==PC->GetMenuRow()?Mint:Cream;
+                if(I==PC->GetMenuRow())DrawRect(Coral,X-16*S,Row+3*S,4*S,25*S);
+                Label(Page==EPalmScreen::Pause?Main[I]:Settings[I],X,Row,1.4f*S,Color);
+
+                if(Page==EPalmScreen::Settings)Label(I==1?FString(Lights[PalmMap::Of(GetWorld()).NightLevel?(UPalmMapStage::NightAsked(this)?1:0):PC->GetLightPhase()]):
+                    FString::Printf(TEXT("%d%%"),PC->GetAmbiencePercent()),X+200*S,Row,1.4f*S,Color);
+            }
+            Label(Page==EPalmScreen::Pause?TEXT("UP / DOWN    ·    ENTER TO SELECT"):TEXT("LEFT / RIGHT TO ADJUST    ·    ENTER TO RETURN"),X,H*.84f,S,Cream);
+        }
+        return;
+    }
+    if(PC->GetScreen()==EPalmScreen::Map){
+
+        if(PalmMapBeachMM::On(this)){ PalmMapBeachMM::DrawBig(*this,Canvas,W,H,S); return; }
+
+        DrawRect(Dark,0,0,W,H);
+        const float Y=H*.12f, D=H*.74f;
+        Label(TEXT("MIAMI BEACH"),W*.5f,Y-40*S,2.f*S,Cream,true);
+        Map({(W-D)*.5f,Y},{D,D},true);
+        Label(TEXT("M   /   CLOSE MAP"),W*.5f,Y+D+12*S,S,Cream,true);
+        return;
+    }
+
+    if(MapCover>0.f){
+        FString Word; int32 Step=0;
+        if(UPalmMapBeachEdges::CoverWord(this,Word,Step)){
+
+            const float WordA=FMath::Clamp((MapCover-.5f)*2.f,0.f,1.f);
+            Label(Word,W*.5f,H*.455f,1.55f*S,FLinearColor(Cream.R,Cream.G,Cream.B,WordA),true);
+            for(int32 I=0;I<5;++I)
+                DrawRect(I==Step?FLinearColor(Coral.R,Coral.G,Coral.B,WordA):FLinearColor(Cream.R,Cream.G,Cream.B,.26f*WordA),
+                    W*.5f+(I-2.5f)*24*S+4*S,H*.455f+46*S,16*S,5*S);
+        }
+    }
+
+    auto* Hero=PC->GetHero();if(!Hero)return;
+    if(MapCover>=1.f)return;
+    if(Hero->IsDead()){
+        DrawRect(FLinearColor(.12f,.015f,.023f,.5f),0,0,W,H);
+        Label(TEXT("OUT COLD"),W*.5f,H*.42f,5*S,Coral,true);
+        return;
+    }
+    if(!PC->ShowsOverlay() || PalmClipWheelOnly()){ WeaponWheel(W,H,WheelScale); return; }
+    if (Detailed)
+    {
+        if (!Detail) Detail = MakeShared<FDetailHUD>();
+        Detail->Draw(*this, *Canvas, *PC);
+        WeaponWheel(W,H,WheelScale);
+        return;
+    }
+    const float B=21*S,D=136*S,R=W-B-D;
+
+    if(PalmMap::Of(GetWorld()).bIslandMaps){
+        DrawRect(Dark,R-4*S,H-B-D-4*S,D+8*S,D+8*S);Map({R,H-B-D},{D,D},false);
+        Label(PC->District(),R,H-B-D-29*S,1.03f*S,Cream);
+    }
+
+    if(PalmMapBeachMM::On(this) && !PalmClipNoMap()) PalmMapBeachMM::DrawMini(*this,Canvas,W,H,S);
+
+    const float PW=272*S,Height=50*S,Top=H-Height-B;
+    DrawRect(Dark,B,Top,PW,Height);DrawRect(Coral,B,Top,3*S,Height);
+    const bool bClip=PalmClipHud();
+    Label(Hero->GetWeaponLabel(),B+12*S,Top+7*S,.88f*S,Mint);
+
+    Label(Hero->IsGrenadeInHand() ? FString::Printf(TEXT("× %d     $%d"),Hero->GetGrenades(),Hero->GetCash()) :
+        FString::Printf(TEXT("%d / %d     $%d"),Hero->GetAmmo(),Hero->GetReserveAmmo(),Hero->GetCash()),B+117*S,Top+7*S,.84f*S,Cream);
+    DrawRect(FLinearColor(.12f,.16f,.14f,1),B+12*S,Top+34*S,PW-24*S,5*S);
+    DrawRect(Mint,B+12*S,Top+34*S,(PW-24*S)*FMath::Clamp(Hero->GetHealth()/100.f,0.f,1.f),5*S);
+
+    if(PalmWantedNow::Stars(Canvas,W,S,Hero->GetWantedLevel(),GetWorld()->GetTimeSeconds(),Coral,Dark)){}
+    else if(Hero->GetWantedLevel()){
+        for(int I=0;I<5;++I)DrawRect(I<Hero->GetWantedLevel()?Coral:Dark,W*.5f+(I-2.5f)*20*S,22*S,15*S,6*S);
+    }
+    FString Hint=Hero->GetInteractionHint();
+    if(auto* Vehicle=Cast<APalmVehicle>(PC->GetPawn())){
+        Label(FString::Printf(TEXT("%s  ·  %.0f km/h"),*Vehicle->GetDisplayName(),Vehicle->GetSpeedKmh()),W*.5f,H-80*S,1.25f*S,Cream,true);
+
+        if(Hint.IsEmpty()||!(PalmMap::Of(GetWorld()).bOursPeople||PalmMap::Of(GetWorld()).bOursHero))Hint=TEXT("F  ·  Exit");
+
+    }
+    if(!Hint.IsEmpty())Label(Hint,W*.5f,H-31*S,S,Cream,true);
+
+    if(bClip && !Hero->IsAiming() && !Hero->IsWeaponWheelOpen()){}
+    else
+    if(!LauncherReticle(W,H,S) && Hero->IsAiming()){ DrawLine(W*.5f-5,H*.5f,W*.5f+5,H*.5f,Cream,1);DrawLine(W*.5f,H*.5f-5,W*.5f,H*.5f+5,Cream,1); }
+    if(Hero->IsWeaponWheelOpen())Label(TEXT("1–6   ·   Select gear"),W*.5f,H*.60f,1.15f*S,Cream,true);
+    WeaponWheel(W,H,S);
+}

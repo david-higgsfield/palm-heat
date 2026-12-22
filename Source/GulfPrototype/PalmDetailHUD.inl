@@ -1,0 +1,151 @@
+#include "PalmSpriteAtlas.inl"
+
+bool PalmClipLook();
+
+static TAutoConsoleVariable<int32> DetailOverlay(TEXT("palm.DetailHUD"), 1, TEXT("Palm Heat player dashboard"));
+static TAutoConsoleVariable<int32> DetailCue(TEXT("palm.DetailCue"), 0, TEXT("Restart the intro dialogue"));
+
+struct FDetailHUD
+{
+    AGulfHUD* Hud = nullptr;
+    UCanvas* Target = nullptr;
+    APalmController* PC = nullptr;
+    AGulfCharacter* Hero = nullptr;
+    APalmVehicle* Car = nullptr;
+    TMap<FName, TStrongObjectPtr<UTexture2D>> Atlas;
+    double Now = 0., StartAt = -1., HitAt = -1., LobbyAt = -1., DefeatAt = -1., BoardAt = -1.;
+    bool bScenario = false;
+    int32 Stars = 0;
+    float Scale = 1.f;
+    FVector2D Origin = FVector2D::ZeroVector;
+
+    FDetailHUD()
+    {
+        int32 Clip = 0;
+        FParse::Value(FCommandLine::Get(), TEXT("-PalmClipPolice="), Clip);
+        bScenario = Clip == 1 && PalmClipLook();
+        const FString Dir = FPaths::ProjectDir() / TEXT("Resources/PalmDetail");
+        for (const auto& Sprite : PalmSprites::Layout)
+        {
+            if (UTexture2D* Sheet = PalmSprites::Load(Dir, Sprite))
+                Atlas.Emplace(FName(Sprite.Name), TStrongObjectPtr<UTexture2D>(Sheet));
+        }
+        UE_LOG(LogTemp, Display, TEXT("PALM_DETAIL icons=%d scenario=%d"), Atlas.Num(), bScenario);
+    }
+
+    static FLinearColor Ink(uint32 RGB, float Opacity)
+    {
+        FLinearColor Color(FColor(uint8(RGB >> 16), uint8(RGB >> 8), uint8(RGB)));
+        Color.A = Opacity;
+        return Color;
+    }
+    void Rect(float X, float Y, float W, float H, uint32 RGB, float Opacity=1.f)
+    {
+        Hud->DrawRect(Ink(RGB,Opacity), Origin.X+X*Scale, Origin.Y+Y*Scale, W*Scale, H*Scale);
+    }
+    void Line(float X, float Y, float U, float V, float Width, uint32 RGB, float Opacity=1.f)
+    {
+        Hud->DrawLine(Origin.X+X*Scale, Origin.Y+Y*Scale, Origin.X+U*Scale, Origin.Y+V*Scale,
+                      Ink(RGB,Opacity), FMath::Max(.65f, Width*Scale));
+    }
+    void Tri(FVector2D A, FVector2D B, FVector2D C, uint32 RGB, float Opacity=1.f)
+    {
+        if (!Target->DefaultTexture) return;
+        FCanvasTriangleItem Item(Origin+A*Scale, Origin+B*Scale, Origin+C*Scale, Target->DefaultTexture->GetResource());
+        Item.BlendMode = SE_BLEND_Translucent;
+        Item.SetColor(Ink(RGB,Opacity));
+        Target->DrawItem(Item);
+    }
+    void Sprite(const TCHAR* Name, float X, float Y, float W, float H, float Opacity=1.f, float Angle=0.f, float Fraction=1.f)
+    {
+        const auto* Sheet = Atlas.Find(FName(Name));
+        if (!Sheet || Opacity <= 0.f || Fraction <= 0.f) return;
+        Hud->DrawTexture(Sheet->Get(), Origin.X+X*Scale, Origin.Y+Y*Scale, W*Scale*Fraction, H*Scale,
+                         0.f,0.f,Fraction,1.f, FLinearColor(1.f,1.f,1.f,Opacity), BLEND_Translucent,1.f,false,Angle,FVector2D(.5,.5));
+    }
+    void Text(const FString& Label, float X, float Y, float Height, uint32 RGB, float Opacity=1.f, int32 Align=0)
+    {
+        static const auto Face = MakeShared<FCompositeFont>(NAME_None, FPaths::EngineContentDir()/TEXT("Slate/Fonts/Roboto-Bold.ttf"),
+                                                           EFontHinting::Default, EFontLoadingPolicy::LazyLoad);
+        const float Pixels = Height*Scale;
+        FSlateFontInfo Font(Face, FMath::Max(7.f, Pixels*1.05f));
+        struct FLabelItem : FCanvasTextItem
+        {
+            using FCanvasTextItem::FCanvasTextItem;
+            using FCanvasTextItem::GetTextSize;
+        };
+        FLabelItem Item(Origin + FVector2D(X*Scale,Y*Scale-Pixels*.28f), FText::FromString(Label), Font, Ink(RGB,Opacity));
+        Item.Font = GEngine->GetMediumFont();
+        if (Align) Item.Position.X -= Item.GetTextSize(1.f).X * (Align==1 ? .5 : 1.);
+        Item.EnableShadow(FLinearColor(0.f,0.f,0.f,.55f*Opacity), FVector2D(2,3)*Scale);
+        Target->DrawItem(Item);
+    }
+
+    float CarIntegrity() const
+    {
+        float Loss = Car->GetBodyDamage();
+        if (const auto* Wreck = UPalmCarWreck::In(Car); Wreck && Wreck->Is(*Car))
+        {
+            const float Crush[4] = {0.f, .19f, .38f, .58f};
+            Loss = FMath::Max(Loss, Crush[FMath::Clamp(Wreck->GetStage(), 0, 3)]);
+        }
+        return FMath::Clamp(1.f-Loss, 0.f, 1.f);
+    }
+
+#include "MapDetail.inl"
+#include "PlayerDetail.inl"
+#include "DashDetail.inl"
+
+    void Draw(AGulfHUD& Owner, UCanvas& Canvas, APalmController& Controller)
+    {
+        Hud = &Owner;
+        Target = &Canvas;
+        PC = &Controller;
+        Now = Hud->GetWorld()->GetTimeSeconds();
+        if (Hero != PC->GetHero())
+        {
+            Hero = PC->GetHero();
+            StartAt = Now;
+            HitAt = LobbyAt = DefeatAt = BoardAt = -1.;
+            Car = nullptr;
+        }
+        if (bScenario && DetailCue.GetValueOnGameThread())
+        {
+            StartAt = Now;
+            DetailCue->Set(0, ECVF_SetByConsole);
+        }
+        APalmVehicle* Driving = Cast<APalmVehicle>(PC->GetPawn());
+        if (Driving != Car)
+        {
+            Car = Driving;
+            BoardAt = Car ? Now : -1.;
+        }
+        Stars = Hero->GetWantedLevel();
+        if (bScenario)
+        {
+            if (const auto* Hotel = UPalmHotelNew::Of(Hud)) HitAt = Hotel->GetLastHitTime();
+            const auto* Wreck = UPalmCarWreck::In(Hud);
+            if (LobbyAt < 0. && Car && Wreck && Wreck->Is(*Car) && Wreck->GetStage()>0) LobbyAt = Now;
+            const auto* Toss = UPalmCarGrenade::In(Hud);
+            if (DefeatAt < 0. && Toss && Toss->GetDefeatAge() >= 0.f) DefeatAt = Now - Toss->GetDefeatAge();
+            if (PalmClipLook())
+                Stars = DefeatAt >= 0. ? 5 : LobbyAt >= 0. ? 4 : HitAt >= 0. ? 2 : 0;
+        }
+        Scale = FMath::Min(Canvas.ClipX/3840.f, Canvas.ClipY/2160.f);
+        Origin = FVector2D((Canvas.ClipX-3840.f*Scale)*.5, (Canvas.ClipY-2160.f*Scale)*.5);
+        DrawPlayer();
+        DrawMap();
+        if (!Hero->IsWeaponWheelOpen()) DrawDash();
+        if (!PalmClipLook() && !Hero->IsWeaponWheelOpen())
+        {
+            FString Say = Hero->GetInteractionHint();
+            if (Say.IsEmpty() && Car) Say = TEXT("F  ·  Exit");
+            if (!Say.IsEmpty()) Text(Say, 1920, 1836, 34, 0xffffff, .9f, 1);
+        }
+        if (Hero->IsAiming() && !Car && !Hero->IsWeaponWheelOpen())
+        {
+            Rect(1915,1075,10,10,0x171526,.48f);
+            Rect(1917,1077,6,6,0xffffff,.91f);
+        }
+    }
+};
