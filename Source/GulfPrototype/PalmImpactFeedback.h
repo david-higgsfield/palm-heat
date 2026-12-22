@@ -1,0 +1,78 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Camera/CameraModifier.h"
+#include "GameFramework/Actor.h"
+#include "Subsystems/WorldSubsystem.h"
+#include "PalmImpactFeedback.generated.h"
+
+class UInstancedStaticMeshComponent;
+class UMaterialInterface;
+class USoundAttenuation;
+class USoundBase;
+class USoundConcurrency;
+class UStaticMesh;
+
+enum class EPalmDebrisSurface : uint8 { Metal, Timber, Glass, Masonry, Plastic };
+
+UCLASS(Transient, NotBlueprintable)
+class UPalmCrashCameraModifier : public UCameraModifier
+{
+    GENERATED_BODY()
+public:
+    void Impulse(FVector CameraNormal, float Strength);
+    virtual bool ModifyCamera(float DeltaTime, FMinimalViewInfo& POV) override;
+private:
+    float Age = 1.f;
+    float Pitch = 0.f;
+    float Roll = 0.f;
+};
+
+UCLASS(Transient, NotBlueprintable)
+class APalmImpactFragments : public AActor
+{
+    GENERATED_BODY()
+public:
+    APalmImpactFragments();
+    void Launch(UStaticMesh* Shape, UMaterialInterface* Surface, EPalmDebrisSurface Kind,
+                const FVector& Normal, float Speed, int32 Seed);
+    virtual void Tick(float DeltaTime) override;
+private:
+    struct FChip
+    {
+        FVector Offset, Velocity, Axis, Scale;
+        FQuat Rotation;
+        float Spin = 0.f;
+        float Life = 0.f;
+        bool bSettled = false;
+    };
+    UPROPERTY() TObjectPtr<UInstancedStaticMeshComponent> Meshes;
+    TArray<FChip> Chips;
+    TArray<FTransform> Transforms;
+    float FloorZ = -500.f;
+    float Age = 0.f;
+};
+
+UCLASS()
+class UPalmImpactFeedback : public UWorldSubsystem
+{
+    GENERATED_BODY()
+public:
+    virtual void OnWorldBeginPlay(UWorld& InWorld) override;
+    void CarImpact(const FVector& Where, const FVector& Normal, float NormalSpeed, float SlideSpeed,
+                   bool bGlassBroke, AController* Driver);
+    void PropBreak(const FVector& Where, const FVector& Normal, float Speed, EPalmDebrisSurface Surface);
+private:
+    UPROPERTY() TObjectPtr<USoundAttenuation> Attenuation;
+    UPROPERTY() TObjectPtr<USoundConcurrency> Concurrency;
+    UPROPERTY() TMap<FName, TObjectPtr<USoundBase>> Sounds;
+    UPROPERTY() TObjectPtr<UStaticMesh> ChipShape;
+    UPROPERTY() TArray<TObjectPtr<UMaterialInterface>> Surfaces;
+    TArray<TWeakObjectPtr<APalmImpactFragments>> Bursts;
+    uint32 Variation = 0;
+
+    bool bCsCarOnly = false, bCsFromCar = false;
+
+    void Cue(FName Name, const FVector& Where, float Volume, float Pitch);
+    void Fragments(const FVector& Where, const FVector& Normal, float Speed, EPalmDebrisSurface Surface);
+};
